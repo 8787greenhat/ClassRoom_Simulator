@@ -37,6 +37,7 @@ const elements = {
   voiceStatus: document.querySelector("#voice-status"),
   voiceCancel: document.querySelector("#voice-cancel"),
   voiceInstall: document.querySelector("#voice-install"),
+  voiceOnline: document.querySelector("#voice-online"),
   voicePreview: document.querySelector("#voice-preview"),
   voiceNote: document.querySelector("#voice-note"),
 };
@@ -49,6 +50,7 @@ const voice = createDictation(window.SpeechRecognition || window.webkitSpeechRec
   elements.voicePreview.textContent = update.preview || "";
   elements.voiceCancel.hidden = !update.active;
   elements.voiceInstall.hidden = !update.installable;
+  elements.voiceOnline.hidden = !update.onlineAvailable;
   elements.voice.setAttribute("aria-pressed", String(update.listening || false));
   elements.voice.querySelector("span").textContent = update.listening ? "停止" : "語音輸入";
   if (update.text) {
@@ -62,15 +64,17 @@ const voice = createDictation(window.SpeechRecognition || window.webkitSpeechRec
   if (update.text) elements.input.focus();
 });
 
-elements.voice.addEventListener("click", () => {
+function startVoice(online) {
   if (state.dictating) {
     voice.stop();
     return;
   }
   toggleHints(false);
   insertionPoint = elements.input.selectionEnd;
-  voice.start();
-});
+  voice.start({ online });
+}
+elements.voice.addEventListener("click", () => startVoice(false));
+elements.voiceOnline.addEventListener("click", () => startVoice(true));
 elements.voiceInstall.addEventListener("click", () => voice.install());
 elements.voiceCancel.addEventListener("click", () => voice.cancel());
 document.addEventListener("visibilitychange", () => {

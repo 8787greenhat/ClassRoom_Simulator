@@ -1,5 +1,10 @@
 # 開發紀錄
 
+## 2026-12-26 — Web Speech API 聽寫與安裝循環
+
+- Chrome 回報套件安裝成功後仍要求安裝。改用明確的聽寫品質，安裝後再次確認可用性。瀏覽器無法本機聽寫時，提供由使用者主動選擇的線上辨識。Whisper 原型暫存於本機 stash。
+- 驗證 Python 181/181、Node 11/11。以 run.ps1 隔離測試 health、建立課堂及語音入口，確認內建瀏覽器顯示線上辨識提示。Chrome 連線中斷，真人麥克風與線上轉寫仍待實測。
+
 ## 2026-12-26 — 試教介面與語音草稿
 
 - 參考 [TeachLivE](https://sciences.ucf.edu/news/virtual-teaching-may-help-gtas-prepare-for-the-classroom/) 的重練流程、[Mursion](https://www.mursion.com/solutions/education/) 的即時互動及[語音草稿](https://help.openai.com/en/articles/12168547-voice-dictation-faq)。學生名單可點名，桌面提示改用側欄，手機可收合。課後顯示發言分布及再練一次。頁首顯示目前選擇的模型。

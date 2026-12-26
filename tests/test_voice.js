@@ -2,16 +2,17 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createDictation, insertSpeech } = require("../classroom_simulator/static/voice.js");
 
-function setup(status = "available") {
+function setup(status = "available", installedStatus = "available") {
   const updates = [];
   class Recognition {
     processLocally = false;
     static async available(options) {
       assert.equal(options.processLocally, true);
+      assert.equal(options.quality, "dictation");
       assert.deepEqual(options.langs, ["zh-TW"]);
       return status;
     }
-    static async install() { status = "available"; return true; }
+    static async install() { status = installedStatus; return true; }
     start() { this.onstart(); }
     stop() { this.onend(); }
     abort() { this.onend(); }
@@ -68,6 +69,46 @@ test("a pending capability check can be cancelled before the mic starts", async 
   await start;
   assert.equal(voice.recognition, null);
   assert.equal(last().active, false);
+});
+
+test("online speech requires a separate explicit action on every attempt", async () => {
+  const { voice, last } = setup("unavailable");
+  await voice.start();
+  assert.equal(voice.recognition, null);
+  assert.equal(last().onlineAvailable, true);
+  assert.match(last().message, /音訊/);
+  await voice.start({ online: true });
+  assert.equal(voice.recognition.processLocally, false);
+  assert.equal(voice.recognition.lang, "zh-TW");
+  voice.recognition.onerror({ error: "network" });
+  assert.match(last().message, /網路/);
+  await voice.start();
+  assert.equal(voice.recognition, null);
+});
+
+test("a false installation success cannot trigger another installation loop", async () => {
+  const { voice, last } = setup("downloadable", "downloadable");
+  await voice.start();
+  await voice.install();
+  assert.doesNotMatch(last().message, /安裝完成/);
+  assert.equal(last().onlineAvailable, true);
+  await voice.start();
+  assert.equal(last().installable, false);
+  assert.equal(voice.recognition, null);
+});
+
+test("a legacy Web Speech browser can only start after opting into online recognition", async () => {
+  let started = false;
+  class Legacy {
+    start() { started = true; this.onstart(); }
+    abort() {}
+  }
+  const voice = createDictation(Legacy, () => {});
+  await voice.start();
+  assert.equal(started, false);
+  await voice.start({ online: true });
+  assert.equal(started, true);
+  voice.cancel();
 });
 
 test("unavailable speech stays local and installation requires a separate action", async () => {

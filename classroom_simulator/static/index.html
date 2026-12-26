@@ -6,8 +6,8 @@
   <title>試教課堂 · ClassRoom Simulator</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/hints.js" defer></script>
-  <script src="/static/voice.js" defer></script>
-  <script src="/static/app.js" defer></script>
+  <script src="/static/voice.js?v=2" defer></script>
+  <script src="/static/app.js?v=2" defer></script>
 </head>
 <body class="workspace">
   <header class="bar">
@@ -65,6 +65,7 @@
         </div>
         <div id="voice-status" hidden>
           <span id="voice-note" role="status"></span>
+          <button type="button" id="voice-online" class="primary" aria-describedby="voice-note" hidden>使用線上辨識</button>
           <button type="button" id="voice-install" hidden>安裝語音套件</button>
           <button type="button" id="voice-cancel" hidden>取消</button>
           <p id="voice-preview"></p>
@@ -72,7 +73,7 @@
         <div class="draft">
           <textarea id="teacher-message" maxlength="2000" rows="2" aria-label="教師發言" aria-describedby="turn-status" placeholder="輸入你的教學內容，或點名一位學生…" disabled></textarea>
           <div class="tools">
-            <button type="button" id="voice-button" aria-pressed="false" title="本機繁體中文語音辨識" disabled>
+            <button type="button" id="voice-button" aria-pressed="false" title="繁體中文語音輸入" disabled>
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6"/></svg>
               <span>語音輸入</span>
             </button>
