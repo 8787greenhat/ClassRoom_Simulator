@@ -16,7 +16,7 @@ from .llm import (
     OllamaProvider,
     ResilientProvider,
 )
-from .evaluation import pending_human_review, response_source
+from .evaluation import evaluation_batch_id, pending_human_review, response_source
 from .service import ClassroomService
 
 
@@ -200,6 +200,7 @@ def run_full_classroom(service: ClassroomService, provider: LLMProvider) -> dict
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "scenario_version": "full-classroom-density-v1",
         "prompt_version": DENSITY_PROMPT_VERSION,
+        "batch_id": evaluation_batch_id(),
         "provider_config": provider_config,
         "summary": {
             "total_turns": len(turn_results),

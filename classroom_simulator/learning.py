@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 
 from .models import StudentProfile, StudentState
@@ -16,8 +17,8 @@ DENSITY_CONCEPTS = (
 CONCEPT_LABELS = {
     "mass": "質量",
     "volume": "體積",
-    "density_ratio": "密度是質量與體積的比值",
-    "material_invariance": "同材料切割前後密度不變",
+    "density_ratio": "密度的計算方式",
+    "material_invariance": "材料切割與密度的關係",
     "unit_conversion": "密度單位換算",
 }
 
@@ -52,6 +53,32 @@ ROLE_INITIAL_BELIEFS = {
     "reserved": {"smaller_piece_less_dense": 1},
     "distracted": {},
 }
+
+
+def mentions_density_formula(text: str) -> bool:
+    """Recognize a stated operation, including everyday descriptions of mass per volume."""
+    compact = re.sub(r"\s+", "", text.lower())
+    mass = r"(?:質量|重量|多重|幾克|幾公克|多沉|多少克)"
+    volume = r"(?:體積|大小|空間|立方公分|立方厘米|立方米|cm[³3]|m[³3])"
+    if re.search(r"密度(?:乘以?|×|\*)體積|體積(?:乘以?|×|\*)密度|質量(?:除以?|÷|[/／])密度", compact):
+        return True
+    if re.search(r"[0-9一二三四五六七八九十]+(?:克|g)[/／](?:立方公分|cm[³3])", compact):
+        return True
+    if re.search(r"m[/／÷]v|(?:克|g)(?:除以|÷|[/／])\d+(?:立方公分|cm[³3])", compact):
+        return True
+    if re.search(rf"(?:每|一|1|單位)(?:一|1|個|單位)?{volume}.{{0,10}}{mass}", compact):
+        return True
+    if not re.search(mass, compact) or not re.search(volume, compact):
+        return False
+    return bool(re.search(r"除|÷|/|／|比值|比率|比例|的比|每單位|商", compact))
+
+
+def can_state_formula(state: StudentState, message: str) -> bool:
+    return (
+        state.concept_mastery.get("density_ratio", 0) >= 2
+        or bool(state.public_formula)
+        or mentions_density_formula(message)
+    )
 
 
 def _clamp_level(value: object) -> int:

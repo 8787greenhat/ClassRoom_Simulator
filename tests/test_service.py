@@ -1,8 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from classroom_simulator.db import Database
+from classroom_simulator.db import Database, TurnConflictError
 from classroom_simulator.llm import LLMProvider, MockProvider, OllamaProvider, ResilientProvider, enforce_role_consistency
 from classroom_simulator.models import AgentReply, StudentState
 from classroom_simulator.roles import PROFILES_BY_ID
@@ -34,6 +35,21 @@ class GuardedAnswerProvider(LLMProvider):
         )
 
 
+class InteractionProvider(LLMProvider):
+    name = "test"
+
+    def __init__(self, *answers):
+        self.answers = iter(answers)
+        self.calls = []
+
+    def reply(self, profile, state, teacher_message, topic, objective, **kwargs):
+        self.calls.append((profile.id, list(state.memory), teacher_message))
+        answer = next(self.answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return AgentReply(response=answer, provider=self.name)
+
+
 class ClassroomServiceTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -42,6 +58,218 @@ class ClassroomServiceTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_public_formula_reaches_other_students_without_granting_mastery_or_private_memory(self):
+        for source in ("teacher", "student"):
+            with self.subTest(source=source):
+                sid = self.service.create_session()["session"]["id"]
+                if source == "teacher":
+                    self.service.send_teacher_message(sid, "密度是質量除以體積。先安靜。", interaction="auto")
+                else:
+                    self.service.send_teacher_message(sid, "小安，密度是什麼？", InteractionProvider("密度是質量除以體積。"))
+                self.service.send_teacher_message(sid, "大家想想，先安靜。", interaction="auto")
+                with patch.object(OllamaProvider, "_chat", return_value=("質量除以體積。", "neutral")) as chat:
+                    snapshot = self.service.send_teacher_message(sid, "小明，你記得怎麼算嗎？", OllamaProvider())
+                self.assertIn("密度是質量除以體積", str(chat.call_args.args[0]))
+                self.assertEqual(snapshot["events"][-1]["content"], "質量除以體積。")
+                state = next(s["state"] for s in snapshot["students"] if s["id"] == "typical")
+                self.assertEqual(len(state["memory"]), 2)
+                self.assertEqual(state["concept_mastery"]["density_ratio"], 1)
+
+    def test_peer_can_ask_about_a_shared_difficulty_without_self_reply(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("我不懂密度怎麼算。", "小明，你也卡在體積嗎？")
+        result = self.service.send_teacher_message(sid, "小明，說說你的想法。", provider, interaction="auto")
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "peer_question")
+        self.assertNotEqual(result["events"][-1]["speaker_id"], "typical")
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_teacher_wait_instruction_beats_a_claim_in_the_same_sentence(self):
+        sid = self.service.create_session()["session"]["id"]
+        result = self.service.send_teacher_message(sid, "越重就越密，大家先想一下，不要回答。", interaction="auto")
+        self.assertEqual(len(result["events"]), 1)
+        self.assertEqual(result["events"][0]["metadata"]["interaction"], "class_silence")
+
+    def test_auto_public_statement_can_leave_the_class_quiet_without_model_calls(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider()
+        result = self.service.send_teacher_message(sid, "大家先把課本翻到第十頁。", provider, interaction="auto")
+        self.assertEqual(len(result["events"]), 1)
+        decision = result["events"][0]["metadata"]["dialogue"]
+        self.assertIsNone(decision["selected_id"])
+        self.assertEqual(set(decision["candidates"]), set(PROFILES_BY_ID))
+        self.assertTrue(all(x["intent"] == "silent" for x in decision["candidates"].values()))
+        self.assertEqual(provider.calls, [])
+        self.assertTrue(all(not s["state"]["memory"] for s in result["students"]))
+
+    def test_peer_claim_can_trigger_one_unsolicited_rebuttal_without_learning(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("越重就一定越密。", "可是大塊木頭也很重啊。")
+        result = self.service.send_teacher_message(sid, "小明，說說你的想法。", provider, interaction="auto")
+        teacher, claim, rebuttal = result["events"]
+        self.assertEqual(teacher["metadata"]["dialogue"]["selected_id"], "typical")
+        self.assertEqual(claim["metadata"]["dialogue"]["candidates"]["typical"]["intent"], "silent")
+        self.assertEqual(rebuttal["speaker_id"], "active")
+        self.assertEqual(rebuttal["metadata"]["interaction"], "peer_rebuttal")
+        self.assertEqual(rebuttal["metadata"]["reply_to_event_id"], claim["id"])
+        self.assertEqual(len(rebuttal["metadata"]["dialogue"]["candidates"]), 5)
+        self.assertIsNone(rebuttal["metadata"]["dialogue"]["selected_id"])
+        self.assertFalse(rebuttal["metadata"]["learning_update"]["applied"])
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(result["students"][0]["state"]["memory"][0]["speaker_type"], "student")
+
+    def test_peer_disagreement_depends_on_each_students_own_belief(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("重的東西不一定比較密。", "可是我覺得越重越密啊。")
+        result = self.service.send_teacher_message(sid, "小明，你怎麼想？", provider, interaction="auto")
+        self.assertEqual(result["events"][-1]["speaker_id"], "misconception")
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "peer_rebuttal")
+        self.assertEqual(result["students"][2]["state"]["misconception_strength"], 3)
+
+    def test_unnamed_followup_keeps_speaker_but_new_question_can_rotate(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("鐵比較重。", "我拿過鐵塊。", "我不確定。")
+        first = self.service.send_teacher_message(sid, "小明，哪一塊比較重？", provider, interaction="auto")
+        second = self.service.send_teacher_message(sid, "你怎麼知道的？", provider, interaction="auto")
+        self.assertEqual(second["events"][-1]["speaker_id"], "typical")
+        self.assertEqual(second["events"][-2]["metadata"]["reply_to_event_id"], first["events"][-1]["id"])
+        self.assertEqual(provider.calls[1][1][-1]["content"], "鐵比較重。")
+        third = self.service.send_teacher_message(sid, "大家想想，密度是什麼？", provider, interaction="auto")
+        self.assertNotEqual(third["events"][-1]["speaker_id"], "typical")
+
+    def test_followup_after_peer_targets_peer_and_does_not_start_another_peer_chain(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("小晴，重的比較密嗎？", "我猜是。", "因為拿起來很沉。")
+        self.service.send_teacher_message(sid, "小哲，問問同學。", provider, interaction="auto")
+        result = self.service.send_teacher_message(sid, "你剛才是怎麼判斷的？", provider, interaction="auto")
+        self.assertEqual(result["events"][-1]["speaker_id"], "reserved")
+        self.assertEqual(len(provider.calls), 3)
+
+    def test_question_after_a_guess_is_still_addressed_to_teacher(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("我覺得重的就比較密。老師，你能舉個例子嗎？", "喔，那要看大小了嗎？")
+        first = self.service.send_teacher_message(sid, "小哲，說說你的想法。", provider, interaction="auto")
+        self.assertEqual(first["events"][-1]["metadata"]["interaction"], "ask_teacher")
+        follow = self.service.send_teacher_message(sid, "比如一大塊木頭和一小塊鐵。", provider, interaction="auto")
+        self.assertEqual(follow["events"][-1]["speaker_id"], "misconception")
+
+    def test_teacher_question_waits_for_teacher_then_returns_to_asker(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("老師，越重就越密嗎？", "那我還要看體積嗎？")
+        first = self.service.send_teacher_message(sid, "小哲，密度跟質量有關。", provider, interaction="auto")
+        question = first["events"][-1]
+        self.assertEqual(question["metadata"]["interaction"], "ask_teacher")
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(self.service.snapshot(sid)["events"][-1]["id"], question["id"])
+        second = self.service.send_teacher_message(sid, "還要看體積。", provider, interaction="auto")
+        teacher, student = second["events"][-2:]
+        self.assertEqual(teacher["metadata"]["reply_to_event_id"], question["id"])
+        self.assertEqual(student["speaker_id"], "misconception")
+        self.assertEqual(student["metadata"]["interaction"], "teacher_followup")
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_peer_question_is_bounded_and_keeps_memories_separate(self):
+        sid = self.service.create_session()["session"]["id"]
+        self.service.send_teacher_message(sid, "小哲，先想想你的私人例子。")
+        provider = InteractionProvider("小晴，越重就越密嗎？", "我不確定，老師可以說明嗎？")
+        snapshot = self.service.send_teacher_message(sid, "小哲，想想密度。", provider, interaction="auto")
+        teacher, question, answer = snapshot["events"][-3:]
+        self.assertEqual(question["metadata"]["target_id"], "reserved")
+        self.assertEqual(answer["metadata"]["reply_to_event_id"], question["id"])
+        self.assertEqual(answer["metadata"]["interaction"], "peer_reply")
+        self.assertEqual(answer["turn_number"], teacher["turn_number"])
+        self.assertEqual([c[0] for c in provider.calls], ["misconception", "reserved"])
+        self.assertNotIn("私人例子", str(provider.calls[1]))
+        self.assertEqual(provider.calls[1][2], question["content"])
+        self.assertFalse(answer["metadata"]["learning_update"]["applied"])
+        self.assertEqual(snapshot["students"][3]["state"]["memory"][0]["speaker_type"], "student")
+        self.assertEqual(snapshot["students"][1]["state"]["memory"], [])
+
+    def test_teacher_can_invite_direct_questions_and_end_while_waiting(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("老師，哪個比較重？", "還沒想好。")
+        first = self.service.send_teacher_message(sid, "小安，你想問什麼？", provider, interaction="auto")
+        self.assertEqual(first["events"][-1]["metadata"]["interaction"], "ask_teacher")
+        end = self.service.send_teacher_message(sid, "今天先到這裡，大家下課。", provider, interaction="auto")
+        self.assertEqual(end["events"][-1]["metadata"]["interaction"], "class_silence")
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_peer_can_see_the_public_example_without_receiving_private_history(self):
+        sid = self.service.create_session()["session"]["id"]
+        self.service.send_teacher_message(sid, "小安，說說你的想法。", InteractionProvider("我不知道。"))
+        self.service.send_teacher_message(sid, "小安，一大塊木頭跟一小塊鐵，哪個比較重？", InteractionProvider("我猜木頭。"))
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("小明，你會選哪一塊？", "neutral"), ("我猜是木頭。", "neutral"),
+        ]) as chat:
+            self.service.send_teacher_message(sid, "小哲，你想問同學哪個地方？", OllamaProvider(), interaction="auto")
+        for call in chat.call_args_list:
+            self.assertIn("一大塊木頭跟一小塊鐵", str(call.args[0]))
+            self.assertNotIn("我不知道。", str(call.args[0]))
+
+    def test_teacher_invitation_to_ask_sets_the_question_mode(self):
+        sid = self.service.create_session()["session"]["id"]
+        result = self.service.send_teacher_message(sid, "小安，你想問什麼？", interaction="auto")
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "ask_teacher")
+        self.assertTrue(result["events"][-1]["content"].startswith("老師，"))
+
+    def test_unaddressed_and_self_addressed_questions_do_not_trigger_another_student(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("會變小嗎？", "小安，這樣會變嗎？")
+        for _ in range(2):
+            snapshot = self.service.send_teacher_message(sid, "小安，你覺得呢？", provider, interaction="auto")
+            self.assertEqual(snapshot["events"][-1]["metadata"]["interaction"], "answer")
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_peer_generation_failure_rolls_back_the_whole_turn(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("小晴，你知道嗎？", RuntimeError("network failure"))
+        with self.assertRaises(RuntimeError):
+            self.service.send_teacher_message(sid, "小哲，想想密度。", provider, interaction="auto")
+        snapshot = self.service.snapshot(sid)
+        self.assertEqual(snapshot["events"], [])
+        self.assertTrue(all(not student["state"]["memory"] for student in snapshot["students"]))
+
+    def test_teacher_can_redirect_a_pending_question_to_another_student(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("老師，改變大小會怎樣？", "我覺得不會變。")
+        self.service.send_teacher_message(sid, "小安，想想密度。", provider, interaction="auto")
+        result = self.service.send_teacher_message(sid, "小明，你來答。", provider, interaction="auto")
+        self.assertEqual(result["events"][-1]["speaker_id"], "typical")
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "answer")
+        self.assertEqual(result["events"][-2]["metadata"]["target_id"], "typical")
+
+    def test_finished_session_rejects_inflight_turn(self):
+        sid = self.service.create_session()["session"]["id"]
+        service = self.service
+
+        class ClosingProvider(LLMProvider):
+            def reply(self, *args, **kwargs):
+                service.finish_session(sid)
+                return AgentReply(response="老師，我有問題？")
+
+        with self.assertRaises(TurnConflictError):
+            self.service.send_teacher_message(sid, "小安，密度跟體積有關。", ClosingProvider(), interaction="auto")
+        self.assertEqual(self.service.snapshot(sid)["events"], [])
+
+    def test_opening_topic_question_uses_the_session_topic_without_starting_a_comparison(self):
+        for message, topic in (
+            ("大家好 今天要教哪個單元", "國中自然科：密度"),
+            ("今天要上哪一個單元？", "自然科：質量與體積"),
+            ("今天要教哪個單元？", "密度"),
+        ):
+            with self.subTest(message=message, topic=topic):
+                sid = self.service.create_session(topic=topic)["session"]["id"]
+                result = self.service.send_teacher_message(sid, message, interaction="auto")
+                event = result["events"][-1]
+                self.assertIn(topic.split("：")[-1], event["content"])
+                self.assertNotIn("？", event["content"])
+                self.assertEqual(event["metadata"]["interaction"], "answer")
+
+    def test_auto_lecture_allows_a_student_to_initiate_a_question(self):
+        sid = self.service.create_session()["session"]["id"]
+        result = self.service.send_teacher_message(sid, "密度是質量除以體積。", interaction="auto")
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "ask_teacher")
+        self.assertEqual(result["events"][-1]["metadata"]["target_id"], "teacher")
 
     def test_session_starts_with_five_independent_students(self):
         snapshot = self.service.create_session()

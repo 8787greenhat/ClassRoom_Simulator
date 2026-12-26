@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterator
 
@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
 """
+
+
+class TurnConflictError(RuntimeError):
+    pass
 
 
 class Database:
@@ -132,9 +136,11 @@ class Database:
         content: str,
         metadata: dict,
         created_at: str,
-    ) -> None:
-        with self.connect() as connection:
-            connection.execute(
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> int:
+        with (nullcontext(connection) if connection is not None else self.connect()) as connection:
+            cursor = connection.execute(
                 """
                 INSERT INTO events(
                     session_id, turn_number, speaker_type, speaker_id,
@@ -151,6 +157,39 @@ class Database:
                     created_at,
                 ),
             )
+
+            return cursor.lastrowid
+
+    def commit_turn(self, session_id: str, turn: int, events: list[dict], states: list[StudentState]) -> None:
+        """Commit only if the session is still active and the generated turn is current."""
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                """SELECT status, COALESCE(MAX(turn_number), 0) AS last_turn
+                   FROM sessions LEFT JOIN events ON sessions.id = events.session_id
+                   WHERE sessions.id = ? GROUP BY sessions.id""",
+                (session_id,),
+            ).fetchone()
+            if not current or current["status"] != "active" or current["last_turn"] != turn - 1:
+                raise TurnConflictError("課堂已更新或結束，請重新確認逐字稿")
+            previous_id = None
+            for event in events:
+                if previous_id is not None:
+                    event["metadata"]["reply_to_event_id"] = previous_id
+                previous_id = self.add_event(session_id, turn, **event, connection=connection)
+            for state in states:
+                self.save_state(session_id, state, connection=connection)
+
+    def last_event(self, session_id: str) -> dict | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM events WHERE session_id = ? ORDER BY id DESC LIMIT 1", (session_id,)
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["metadata"] = json.loads(item.pop("metadata_json"))
+        return item
 
     def list_events(self, session_id: str) -> list[dict]:
         with self.connect() as connection:
@@ -201,8 +240,8 @@ class Database:
             states[row["role_id"]] = state
         return states
 
-    def save_state(self, session_id: str, state: StudentState) -> None:
-        with self.connect() as connection:
+    def save_state(self, session_id: str, state: StudentState, *, connection: sqlite3.Connection | None = None) -> None:
+        with (nullcontext(connection) if connection is not None else self.connect()) as connection:
             connection.execute(
                 """
                 UPDATE student_states

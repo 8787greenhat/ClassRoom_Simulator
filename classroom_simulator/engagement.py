@@ -51,7 +51,7 @@ ROLE_INITIAL_ENGAGEMENT = {
     },
 }
 
-DENSITY_TERMS = ("密度", "質量", "體積", "重量", "切割", "材料")
+DENSITY_TERMS = ("密度", "質量", "體積", "重量", "切割", "切半", "切成", "切一半", "材料", "立方公分")
 
 
 def _clamp_score(value: object) -> float:

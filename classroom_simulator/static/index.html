@@ -1,60 +1,88 @@
 <!doctype html>
 <html lang="zh-Hant">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ClassRoom Simulator</title>
-    <link rel="stylesheet" href="/static/styles.css" />
-  </head>
-  <body>
-    <header class="topbar">
-      <div>
-        <p class="eyebrow">國中自然科 · 密度單元</p>
-        <h1>多代理人模擬課堂</h1>
-      </div>
-      <div>
-        <a href="/evaluations">評測觀察台</a>
-        <div id="model-status" class="status">檢查模型中</div>
-      </div>
-    </header>
-
-    <main class="layout">
-      <aside class="panel setup-panel">
-        <h2>課堂設定</h2>
-        <label>教學主題<input id="topic" value="國中自然科：密度" /></label>
-        <label>教學目標<textarea id="objective">理解密度是質量與體積的比值，並修正常見迷思</textarea></label>
-        <label>回應模型
-          <select id="model-select" disabled>
-            <option value="">載入模型中</option>
-          </select>
-        </label>
-        <button id="start-button" class="primary">建立新課堂</button>
-        <button id="finish-button" class="secondary" disabled>結束課堂</button>
-        <p class="hint">可在每輪送出前切換模型，逐字稿會記錄實際選擇。未連接 Ollama 時會自動使用模擬回應。</p>
-      </aside>
-
-      <section class="classroom">
-        <div id="students" class="students"></div>
-        <section class="panel conversation-panel">
-          <div class="conversation-header">
-            <div>
-              <p class="eyebrow">逐字稿</p>
-              <h2 id="session-title">尚未建立課堂</h2>
-            </div>
-            <span id="turn-count" class="turn-count">0 輪</span>
-          </div>
-          <div id="messages" class="messages">
-            <div class="empty-state">建立課堂後，從下方輸入第一句教學內容。</div>
-          </div>
-          <form id="message-form" class="composer">
-            <textarea id="teacher-message" placeholder="例如：小哲，你覺得同樣大小的鐵塊和木塊，哪一個密度比較大？" disabled></textarea>
-            <button id="send-button" class="primary" disabled>送出</button>
-          </form>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>試教課堂 · ClassRoom Simulator</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/hints.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body class="workspace">
+  <header class="bar">
+    <a class="brand" href="/">
+      <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="#116758"/><path d="M7 10q6-2 11 2 5-4 11-2v16q-6-2-11 1-5-3-11-1zM18 12v15" stroke="white" stroke-width="2" stroke-linejoin="round" fill="none"/></svg>
+      ClassRoom <span>Simulator</span>
+    </a>
+    <nav aria-label="主要導覽">
+      <a href="/" aria-current="page">試教課堂</a>
+      <a href="/guide" target="_blank" rel="noopener">教學指引</a>
+      <a href="/evaluations">評測觀察台</a>
+    </nav>
+    <span id="model-status" class="status" role="status">檢查模型中</span>
+  </header>
+  <main class="layout">
+    <aside class="sidebar">
+      <details class="panel settings" open>
+        <summary>課堂設定</summary>
+        <div class="fields">
+          <label>教學主題<input id="topic" value="國中自然科：密度"></label>
+          <label>教學目標<textarea id="objective" rows="2">理解密度是質量與體積的比值，並修正常見迷思</textarea></label>
+          <label>回應模型<select id="model-select" disabled><option value="">載入模型中</option></select></label>
+        </div>
+      </details>
+      <details id="roster" class="panel roster" open>
+        <summary>學生名單 <span id="student-count"></span></summary>
+        <div id="students"></div>
+      </details>
+    </aside>
+    <section class="panel classroom" aria-labelledby="session-title">
+      <header class="class-header">
+        <div>
+          <p class="eyebrow">試教逐字稿</p>
+          <h1 id="session-title">國中自然科：密度</h1>
+        </div>
+        <span id="turn-count" class="count">0 輪</span>
+        <button id="finish-button" type="button" class="secondary" disabled hidden>結束課堂</button>
+        <button id="restart-button" type="button" class="secondary" hidden>建立新課堂</button>
+      </header>
+      <div id="messages" class="messages" tabindex="0" aria-label="課堂對話">
+        <section id="welcome" class="welcome">
+          <img src="/static/density.png" alt="桌上的木塊、鐵塊、電子秤和尺" width="1536" height="1024">
+          <h2>準備好試教了嗎？</h2>
+          <p>從兩塊一樣大的材料開始，讓學生猜猜哪一塊比較重。</p>
+          <button id="start-button" type="button" class="primary">建立新課堂 <span aria-hidden="true">→</span></button>
         </section>
-      </section>
-    </main>
-
-    <script src="/static/app.js" defer></script>
-  </body>
+      </div>
+      <form id="message-form" class="composer">
+        <p id="turn-status" role="status" aria-atomic="true"></p>
+        <div class="draft">
+          <textarea id="teacher-message" maxlength="2000" rows="2" aria-label="教師發言" aria-describedby="turn-status" placeholder="輸入你的教學內容，或點名一位學生…" disabled></textarea>
+          <div class="tools">
+            <button type="button" id="hint-button" aria-controls="hints" aria-expanded="false" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17h6m-5 4h4M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9"/></svg>
+              下一句可以怎麼問？
+            </button>
+            <label class="mode"><span>本輪互動</span>
+              <select id="interaction-mode" disabled>
+                <option value="auto">自動互動</option>
+                <option value="ask_teacher">讓學生問老師</option>
+                <option value="ask_peer">讓學生問同學</option>
+                <option value="standard">老師問、學生答</option>
+              </select>
+            </label>
+            <button id="send-button" class="primary" disabled>送出</button>
+          </div>
+        </div>
+        <section id="hints" hidden aria-label="發言提示">
+          <div class="hint-title"><strong>選一句放入輸入框，可再修改</strong>
+            <button type="button" aria-label="關閉提示" id="close-hints">×</button>
+          </div>
+          <div id="options"></div>
+        </section>
+        <div class="foot"><span id="selected-hint"></span><span>Enter 送出　Shift + Enter 換行</span></div>
+      </form>
+    </section>
+  </main>
+</body>
 </html>
-

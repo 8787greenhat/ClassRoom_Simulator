@@ -29,6 +29,7 @@
         <form id="evaluation-form" class="run-form">
           <label for="evaluation-provider">Provider</label>
           <select id="evaluation-provider" name="provider">
+            <option value="gemini">Gemini 3.5 Flash-Lite（Google 免費方案）</option>
             <option value="mock">Mock（流程檢查）</option>
             <option value="ollama">Ollama（本機模型）</option>
           </select>
@@ -51,6 +52,7 @@
         </form>
 
         <div class="warning-stack">
+          <p id="gemini-notice" class="warning">Gemini 評測會將合成題目與學生提示傳給 Google，使用專案的 API 額度。</p>
           <p id="shared-ollama-warning" class="warning">
             評測與課堂共用本機 Ollama；執行期間，課堂模型回覆可能變慢。
           </p>
@@ -86,6 +88,7 @@
             <select id="source-filter">
               <option value="all">全部來源</option>
               <option value="raw_ollama">Raw Ollama</option>
+              <option value="raw_gemini">Raw Gemini</option>
               <option value="retried">Retried</option>
               <option value="guarded">Guarded</option>
               <option value="fallback">Fallback</option>

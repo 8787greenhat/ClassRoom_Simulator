@@ -49,6 +49,7 @@ const statusLabels = {
 
 const sourceLabels = {
   raw_ollama: "Raw Ollama",
+  raw_gemini: "Raw Gemini",
   retried: "Retried",
   guarded: "Guarded",
   fallback: "Fallback",
@@ -104,6 +105,7 @@ function reportSummaryParts(detail, report, summary) {
   if (model) parts.push(`模型 ${model}`);
   const versions = [
     report.prompt_version && `Prompt ${report.prompt_version}`,
+    report.batch_id && `批次 ${report.batch_id}`,
     report.evaluator_version && `Evaluator ${report.evaluator_version}`,
   ].filter(Boolean);
   if (versions.length) parts.push(versions.join(" / "));
@@ -132,6 +134,8 @@ function hasActiveRun() {
 
 function updateStartState() {
   const useOllama = elements.provider.value === "ollama";
+  document.querySelector("#shared-ollama-warning").hidden = !useOllama;
+  document.querySelector("#gemini-notice").hidden = elements.provider.value !== "gemini";
   elements.model.disabled = !useOllama;
   elements.model.required = useOllama;
   elements.startButton.disabled = state.starting || hasActiveRun();

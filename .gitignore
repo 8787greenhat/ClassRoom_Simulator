@@ -3,7 +3,9 @@ __pycache__/
 .venv/
 .pytest_cache/
 data/*.db
+data/gemini-rate.lock
 !data/.gitkeep
 data/evaluations/
 .superpowers/
+.env
 

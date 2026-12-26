@@ -56,6 +56,7 @@ ollama pull qwen2.5:7b
 
 ```powershell
 .\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider mock
+.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider gemini --output data/evaluations/gemini-baseline.json
 .\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --repeats 10
 .\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --model qwen2.5:7b --repeats 10
 .\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --repeats 10 --output docs/evaluations/results/ollama-density-current.json
@@ -68,7 +69,9 @@ ollama pull qwen2.5:7b
 .\.venv\Scripts\python.exe -m classroom_simulator.classroom_scenario --provider ollama --model qwen2.5:7b --output docs/evaluations/results/full-classroom-density-v1.json
 ```
 
-指定 `--output` 時會保存完整 UTF-8 JSON、模型設定、Prompt/評測版本、逐情境通過率及原始回應。mock 用來確認評測流程可重複；Ollama 結果才用來觀察模型角色表現。研究結論不應建立在單次輸出上。
+評測觀察台與開發評測預設使用 Gemini 3.5 Flash-Lite。執行前在環境變數或專案 `.env` 設定 `GEMINI_API_KEY`，確認 Google AI Studio 的專案免費額度。網頁評測與同一專案目錄的命令列共用請求間隔。每次請求至少間隔 20 秒，遇到 HTTP 429 至少等 65 秒。重試與同儕接話也會使用額度。試教課堂的即時互動使用本機模型。
+
+指定 `--output` 時會保存完整 UTF-8 JSON、模型設定、Prompt/評測版本、逐情境通過率及原始回應。mock 用來確認評測流程可重複，模型角色表現依實際來源分開檢查。
 
 完整測試層級、人工覆核欄位與結果判讀方式見 `docs/TESTING.md`。使用過的 holdout 不可再拿來調整 Prompt 後宣稱泛化改善。
 

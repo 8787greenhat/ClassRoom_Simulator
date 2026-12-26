@@ -1,0 +1,33 @@
+.guide { width: min(1080px, 100% - 2 * var(--pad)); margin: 32px auto 60px; }
+.intro { display: grid; grid-template-columns: 1.6fr 1fr; overflow: hidden; background: #fff6e3; border-color: #e9dec8; }
+.intro div { padding: clamp(24px, 4vw, 48px); align-self: center; }
+.intro h1 { font-size: clamp(25px, 3vw, 36px); margin: 10px 0 16px; }
+.intro p:not(.eyebrow) { color: #435b55; margin-bottom: 22px; }
+.intro a { font-weight: 700; }
+.intro img { width: 100%; height: 100%; object-fit: cover; }
+.lesson { margin-top: 24px; display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 24px; align-items: start; }
+.outline { position: sticky; top: 20px; display: grid; padding: 12px; }
+.outline a { padding: 10px 14px; text-decoration: none; border-radius: 10px; }
+.outline a:hover { background: var(--soft); }
+.notes { padding: 0 clamp(20px, 4vw, 48px); line-height: 1.85; }
+.notes section { padding-block: 30px; scroll-margin: 16px; }
+.notes section + section { border-top: 1px solid var(--line); }
+.notes h2 { color: var(--green); margin-bottom: 14px; }
+.notes h3 { font-size: 17px; margin: 22px 0 6px; }
+.notes p + p { margin-top: 12px; }
+blockquote { margin: 18px 0; padding: 14px 18px; border-left: 3px solid #348e83; background: var(--soft); border-radius: 0 10px 10px 0; }
+table { width: 100%; border-collapse: collapse; text-align: left; margin-top: 16px; font-variant-numeric: tabular-nums; }
+th, td { padding: 10px 6px; border-bottom: 1px solid var(--line); }
+thead { background: #f3f6f5; }
+ul { padding-left: 22px; margin-bottom: 0; }
+li { margin-top: 8px; }
+@media (max-width: 760px) {
+  .guide { margin-top: 16px; }
+  .intro, .lesson { grid-template-columns: 1fr; }
+  .intro img { height: 180px; object-fit: contain; grid-row: 1; }
+  .intro div { padding-top: 12px; }
+  .outline { position: static; grid-template-columns: repeat(2, 1fr); }
+  .notes { padding: 0 16px; }
+  table { font-size: 13px; }
+  th, td { padding-inline: 3px; }
+}

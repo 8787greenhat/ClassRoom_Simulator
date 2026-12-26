@@ -29,6 +29,9 @@ class StudentState:
     concept_mastery: dict[str, int] = field(default_factory=dict)
     misconception_beliefs: dict[str, int] = field(default_factory=dict)
     engagement_state: dict[str, float] = field(default_factory=dict)
+    # Rebuilt from delivered classroom events for each turn, never saved as personal memory.
+    public_formula: str = ""
+    recent_public_question: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

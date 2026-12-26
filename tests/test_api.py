@@ -24,6 +24,45 @@ class ModelSelectionApiTests(unittest.TestCase):
         main.service = self.original_service
         self.temp_dir.cleanup()
 
+    def test_hint_is_recorded_only_on_the_submitted_teacher_turn(self):
+        sid = main.create_session(main.CreateSessionRequest())["session"]["id"]
+        reply = main.send_message(sid, main.TeacherMessageRequest(
+            message="小哲，你怎麼判斷的？", provider="mock", hint_id="evidence",
+        ))
+        self.assertEqual(reply["events"][0]["metadata"]["hint_id"], "evidence")
+        self.assertNotIn("hint_id", reply["events"][1]["metadata"])
+        plain = main.send_message(sid, main.TeacherMessageRequest(message="再想想看。", provider="mock"))
+        self.assertNotIn("hint_id", plain["events"][2]["metadata"])
+        with self.assertRaises(ValueError):
+            main.TeacherMessageRequest(message="你好", hint_id="unknown")
+
+    def test_interactive_mode_allows_both_question_targets(self):
+        sid = main.create_session(main.CreateSessionRequest())["session"]["id"]
+        result = main.send_message(sid, main.TeacherMessageRequest(message="小安，密度是質量除以體積。", interaction="ask_teacher"))
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "ask_teacher")
+        result = main.send_message(sid, main.TeacherMessageRequest(message="要看兩個量。", interaction="auto"))
+        self.assertEqual(result["events"][-1]["speaker_id"], "active")
+        result = main.send_message(sid, main.TeacherMessageRequest(message="小哲，想想重量。", interaction="ask_peer"))
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "peer_reply")
+        self.assertEqual(len(result["events"]), 7)
+
+    def test_explicit_ollama_error_preserves_classroom_and_does_not_use_mock(self):
+        sid = main.create_session(main.CreateSessionRequest())["session"]["id"]
+        request = main.TeacherMessageRequest(message="今天上哪個單元？", provider="ollama")
+        with patch.object(main.ollama, "reply", side_effect=RuntimeError("connection failed")):
+            with self.assertRaises(HTTPException) as failure:
+                main.send_message(sid, request)
+        self.assertEqual(failure.exception.status_code, 503)
+        self.assertEqual(main.get_session(sid)["events"], [])
+
+    def test_explicit_mock_is_identified_without_ollama_model_or_fallback(self):
+        sid = main.create_session(main.CreateSessionRequest())["session"]["id"]
+        reply = main.send_message(sid, main.TeacherMessageRequest(message="今天上哪個單元？", provider="mock"))
+        meta = reply["events"][-1]["metadata"]
+        self.assertEqual(meta["provider"], "mock")
+        self.assertIsNone(meta["model"])
+        self.assertFalse(meta["fallback_used"])
+
     def test_models_endpoint_lists_installed_models(self):
         installed = [
             {

@@ -1,4 +1,4 @@
-const state = { sessionId: null, snapshot: null, busy: false, modelsAvailable: false };
+const state = { sessionId: null, snapshot: null, busy: false, modelsAvailable: false, hint: null };
 
 const behaviorLabels = {
   on_task: "投入課程",
@@ -16,6 +16,8 @@ const elements = {
   topic: document.querySelector("#topic"),
   objective: document.querySelector("#objective"),
   model: document.querySelector("#model-select"),
+  interaction: document.querySelector("#interaction-mode"),
+  turnStatus: document.querySelector("#turn-status"),
   start: document.querySelector("#start-button"),
   finish: document.querySelector("#finish-button"),
   students: document.querySelector("#students"),
@@ -25,6 +27,12 @@ const elements = {
   form: document.querySelector("#message-form"),
   input: document.querySelector("#teacher-message"),
   send: document.querySelector("#send-button"),
+  restart: document.querySelector("#restart-button"),
+  roster: document.querySelector("#roster"),
+  hints: document.querySelector("#hints"),
+  hintButton: document.querySelector("#hint-button"),
+  selectedHint: document.querySelector("#selected-hint"),
+  options: document.querySelector("#options"),
 };
 
 async function request(url, options = {}) {
@@ -33,7 +41,7 @@ async function request(url, options = {}) {
     ...options,
   });
   const body = await response.json();
-  if (!response.ok) throw new Error(body.detail || "請求失敗");
+  if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : "請檢查輸入內容");
   return body;
 }
 
@@ -49,29 +57,109 @@ function escapeHtml(value) {
 function setBusy(busy) {
   state.busy = busy;
   const active = state.snapshot?.session?.status === "active";
-  elements.send.disabled = busy || !active;
+  elements.send.disabled = busy || !active || !elements.input.value.trim();
+  elements.hintButton.disabled = busy || !active;
+  elements.topic.disabled = elements.objective.disabled = busy || active;
+  elements.restart.disabled = busy;
+  elements.restart.hidden = !state.snapshot || active;
+  elements.finish.hidden = !active;
   elements.input.disabled = busy || !active;
   elements.start.disabled = busy;
   elements.model.disabled = busy || !state.modelsAvailable;
+  const waiting = state.snapshot?.events.at(-1)?.metadata?.interaction === "ask_teacher";
+  elements.interaction.disabled = busy || !active || waiting;
   elements.finish.disabled = busy || !active;
-  elements.send.textContent = busy ? "回應中…" : "送出";
+  elements.send.textContent = busy ? "回應中…" : waiting ? "回覆學生" : "送出";
+}
+
+function toggleHints(open) {
+  elements.hints.hidden = !open;
+  elements.hintButton.setAttribute("aria-expanded", String(open));
+  if (!open) return;
+  elements.options.replaceChildren();
+  for (const hint of suggestions(state.snapshot)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    const label = document.createElement("strong");
+    label.textContent = hint.label;
+    button.append(label, hint.text);
+    button.addEventListener("click", () => {
+      if (elements.input.value.trim() && !confirm("要用這句提示取代目前的草稿嗎？")) return;
+      elements.input.value = hint.text;
+      state.hint = hint;
+      elements.selectedHint.textContent = "已套用 · " + hint.label;
+      toggleHints(false);
+      setBusy(false);
+      elements.input.focus();
+    });
+    elements.options.append(button);
+  }
+  elements.options.firstElementChild.focus();
+  elements.messages.scrollTop = elements.messages.scrollHeight;
+}
+
+function clearDraft() {
+  state.hint = null;
+  elements.selectedHint.textContent = "";
+  elements.input.value = "";
+  toggleHints(false);
+}
+
+elements.hintButton.addEventListener("click", () => toggleHints(elements.hints.hidden));
+document.querySelector("#close-hints").addEventListener("click", () => {
+  toggleHints(false);
+  elements.hintButton.focus();
+});
+elements.form.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !elements.hints.hidden) {
+    toggleHints(false);
+    elements.hintButton.focus();
+  }
+});
+elements.input.addEventListener("input", () => {
+  if (!elements.input.value.trim()) {
+    state.hint = null;
+    elements.selectedHint.textContent = "";
+  }
+  elements.send.disabled = !elements.input.value.trim();
+});
+
+function showError(error) {
+  elements.turnStatus.textContent = error.message;
+  elements.turnStatus.classList.add("error");
+  setBusy(false);
 }
 
 function render(snapshot) {
+  clearDraft();
+  elements.turnStatus.classList.remove("error");
   state.snapshot = snapshot;
   const session = snapshot.session;
-  const studentEvents = snapshot.events.filter((event) => event.speaker_type === "student");
-  const latestStudent = studentEvents.at(-1)?.speaker_id;
+  const latestStudent = snapshot.events.at(-1)?.speaker_id;
   elements.title.textContent = `${session.topic}${session.status === "finished" ? "（已結束）" : ""}`;
-  elements.turnCount.textContent = `${studentEvents.length} 輪`;
+  const last = snapshot.events.at(-1);
+  const studentsById = Object.fromEntries(snapshot.students.map((student) => [student.id, student]));
+  elements.turnCount.textContent = `${last?.turn_number ?? 0} 輪`;
+  const waiting = last?.metadata?.interaction === "ask_teacher";
+  elements.turnStatus.textContent = session.status !== "active" ? "課堂已結束"
+    : waiting ? `${studentsById[last.speaker_id].name} 正在等你的回答`
+    : last?.metadata?.interaction === "class_silence" ? "全班暫時沒人接話，你可以繼續說明或點名"
+    : last?.metadata?.interaction === "peer_rebuttal" || last?.metadata?.interaction === "peer_question" ? "同學已接話，輪到你回應"
+    : last?.metadata?.interaction === "peer_reply" ? "同學已回答，輪到你接話"
+    : "輪到你發言";
 
+  const expanded = new Set([...elements.students.querySelectorAll("details[open]")].map(card => card.dataset.id));
+  document.querySelector("#student-count").textContent = snapshot.students.length + " 人";
   elements.students.innerHTML = snapshot.students.map((student) => {
     const strength = student.state.misconception_strength;
     const engagement = student.state.engagement_state || {};
     const percent = (value) => Math.round(Number(value || 0) * 100);
     return `
-      <article class="student-card ${student.id === latestStudent ? "speaking" : ""}" style="--student-color:${student.color}">
-        <div class="student-name"><span>${escapeHtml(student.name)}</span><span>${student.state.participation_count} 次</span></div>
+      <details data-id="${escapeHtml(student.id)}" ${expanded.has(student.id) ? "open" : ""} class="student-card ${student.id === latestStudent ? "speaking" : ""}" style="--student-color:${student.color}">
+        <summary><span class="avatar">${escapeHtml(student.name.slice(-1))}</span>
+          <strong>${escapeHtml(student.name)}</strong>
+          <span class="participation">${student.state.participation_count} 次發言</span>
+        </summary>
         <div class="student-role">${escapeHtml(student.personality)}</div>
         <div class="student-meta">
           <span class="chip">程度 ${escapeHtml(student.ability_level)}</span>
@@ -81,42 +169,58 @@ function render(snapshot) {
           <span class="chip">信心 ${percent(engagement.confidence)}%</span>
           <span class="chip">記憶 ${Math.floor(student.state.memory.length / 2)} 輪</span>
         </div>
-      </article>`;
+      </details>`;
   }).join("");
 
   if (!snapshot.events.length) {
-    elements.messages.innerHTML = '<div class="empty-state">課堂已建立。輸入第一句教學內容開始模擬。</div>';
+    elements.messages.innerHTML = '<div class="empty-state"><h2>學生已就座</h2><p>先問問大家對木塊和鐵塊的想法，或從下方選一句開場白。</p></div>';
   } else {
-    const studentsById = Object.fromEntries(snapshot.students.map((student) => [student.id, student]));
     elements.messages.innerHTML = snapshot.events.map((event) => {
       const teacher = event.speaker_type === "teacher";
       const student = studentsById[event.speaker_id];
-      const provider = event.metadata?.provider ? `<span class="provider">· ${escapeHtml(event.metadata.provider)}</span>` : "";
-      const model = event.metadata?.model ? `<span class="provider">· ${escapeHtml(event.metadata.model)}</span>` : "";
+      const source = event.metadata?.provider;
+      const provider = source ? `<span class="provider">· ${escapeHtml(source === "mock" ? "mock 模擬" : source)}</span>` : "";
+      const model = event.metadata?.model && source !== "mock" ? `<span class="provider">· ${escapeHtml(event.metadata.model)}</span>` : "";
       const behaviorType = event.metadata?.behavior_type;
       const behavior = behaviorType ? `<span class="provider">· ${escapeHtml(behaviorLabels[behaviorType] || behaviorType)}</span>` : "";
       const guarded = event.metadata?.guarded ? '<span class="provider">· 系統修正</span>' : "";
+      const target = studentsById[event.metadata?.target_id]?.name;
+      const interaction = {
+        ask_teacher: "問老師",
+        ask_peer: `問${target}`,
+        peer_reply: `回答${target}`,
+        peer_rebuttal: `反駁${target}`,
+        peer_question: `追問${target}`,
+        rebuttal: "提出不同意見",
+        class_silence: "全班暫時安靜",
+        teacher_followup: "回應老師",
+        student_followup: "接續回答",
+      }[event.metadata?.interaction] || (teacher && target ? `接續${target}的發言` : "");
+      const label = interaction ? ` · ${escapeHtml(interaction)}` : "";
+      const hint = event.metadata?.hint_id ? " · 使用提示" : "";
       return `
-        <article class="message ${teacher ? "teacher" : "student"}">
+        <article class="message ${teacher ? "teacher" : "student"}" style="--student-color:${student?.color || "#116758"}">
+          ${teacher ? "" : `<span class="avatar" aria-hidden="true">${escapeHtml(student?.name.slice(-1) || "學")}</span>`}
           <div class="message-body">
-            <div class="message-meta">${teacher ? "教師" : escapeHtml(student?.name || event.speaker_id)} · 第 ${event.turn_number} 輪 ${provider}${teacher ? "" : model}${teacher ? "" : behavior}${teacher ? "" : guarded}</div>
+            <div class="message-meta"><strong>${teacher ? "教師" : escapeHtml(student?.name || event.speaker_id)}</strong>${label} · 第 ${event.turn_number} 輪${hint} ${provider}${teacher ? "" : model}${teacher ? "" : behavior}${teacher ? "" : guarded}</div>
             <div class="bubble">${escapeHtml(event.content)}</div>
           </div>
         </article>`;
     }).join("");
-    elements.messages.scrollTop = elements.messages.scrollHeight;
   }
   setBusy(false);
+  elements.messages.scrollTop = elements.messages.scrollHeight;
 }
 
 async function checkHealth() {
+  elements.status.classList.remove("online", "fallback");
   try {
     const health = await request("/api/health");
     if (health.ollama_available) {
       elements.status.textContent = `Ollama · ${health.model}`;
       elements.status.classList.add("online");
     } else {
-      elements.status.textContent = "模擬回應模式";
+      elements.status.textContent = "Ollama 未連線";
       elements.status.classList.add("fallback");
     }
   } catch {
@@ -135,10 +239,7 @@ async function loadModels() {
     const payload = await request("/api/models");
     elements.model.innerHTML = "";
     if (!payload.models.length) {
-      state.modelsAvailable = false;
-      elements.model.innerHTML = '<option value="">模擬回應模式</option>';
-      elements.model.disabled = true;
-      return;
+      elements.model.innerHTML = '<option value="">Ollama 預設模型（重試）</option>';
     }
     for (const model of payload.models) {
       const option = document.createElement("option");
@@ -147,16 +248,20 @@ async function loadModels() {
       option.selected = model.name === payload.default;
       elements.model.append(option);
     }
-    state.modelsAvailable = true;
-    elements.model.disabled = false;
   } catch {
-    state.modelsAvailable = false;
-    elements.model.innerHTML = '<option value="">無法取得模型清單</option>';
-    elements.model.disabled = true;
+    elements.model.innerHTML = '<option value="">Ollama 預設模型（重試）</option>';
   }
+  const mock = document.createElement("option");
+  mock.value = "";
+  mock.dataset.provider = "mock";
+  mock.textContent = "mock（固定模擬回應）";
+  elements.model.append(mock);
+  state.modelsAvailable = true;
+  elements.model.disabled = state.busy;
 }
 
-elements.start.addEventListener("click", async () => {
+async function startClass() {
+  if (state.busy) return;
   setBusy(true);
   try {
     const snapshot = await request("/api/sessions", {
@@ -164,34 +269,51 @@ elements.start.addEventListener("click", async () => {
       body: JSON.stringify({ topic: elements.topic.value, objective: elements.objective.value }),
     });
     state.sessionId = snapshot.session.id;
+    elements.roster.hidden = false;
+    elements.roster.open = !matchMedia("(max-width: 760px)").matches;
+    document.querySelector(".settings").open = false;
+    elements.interaction.value = "auto";
     render(snapshot);
     elements.input.focus();
   } catch (error) {
-    alert(error.message);
-    setBusy(false);
+    showError(error);
   }
-});
+}
+elements.roster.hidden = true;
+if (matchMedia("(max-width: 760px)").matches) document.querySelector(".settings").open = false;
+elements.start.addEventListener("click", startClass);
+elements.restart.addEventListener("click", startClass);
 
 elements.form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const message = elements.input.value.trim();
-  if (!message || !state.sessionId) return;
-  elements.input.value = "";
+  if (!message || !state.sessionId || state.busy) return;
+  toggleHints(false);
+  elements.turnStatus.classList.remove("error");
+  elements.turnStatus.textContent = "等待學生回應…";
   setBusy(true);
   try {
     render(await request(`/api/sessions/${state.sessionId}/messages`, {
       method: "POST",
-      body: JSON.stringify({ message, model: elements.model.value || null }),
+      body: JSON.stringify({
+        message,
+        provider: elements.model.selectedOptions[0]?.dataset.provider || "ollama",
+        model: elements.model.value || null,
+        interaction: elements.interaction.value,
+        hint_id: state.hint?.id,
+      }),
     }));
+    elements.interaction.value = "auto";
+    elements.input.focus();
   } catch (error) {
-    alert(error.message);
-    elements.input.value = message;
-    setBusy(false);
+    showError(error);
+    elements.input.focus();
+    checkHealth();
   }
 });
 
 elements.input.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     elements.form.requestSubmit();
   }
@@ -199,12 +321,12 @@ elements.input.addEventListener("keydown", (event) => {
 
 elements.finish.addEventListener("click", async () => {
   if (!state.sessionId) return;
+  if (elements.input.value.trim() && !confirm("結束課堂會清除尚未送出的草稿，確定結束嗎？")) return;
   setBusy(true);
   try {
     render(await request(`/api/sessions/${state.sessionId}/finish`, { method: "POST" }));
   } catch (error) {
-    alert(error.message);
-    setBusy(false);
+    showError(error);
   }
 });
 

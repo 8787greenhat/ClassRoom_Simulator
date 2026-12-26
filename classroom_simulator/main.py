@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .db import Database
+from .db import Database, TurnConflictError
 from .evaluation import SCENARIO_SUITES, evaluate_provider
 from .evaluation_archive import (
     LegacyArchiveError,
@@ -25,7 +25,7 @@ from .evaluation_jobs import (
     EvaluationRunNotFoundError,
     InvalidReviewError,
 )
-from .llm import MockProvider, OllamaProvider, ResilientProvider
+from .llm import GeminiProvider, MockProvider, OllamaProvider, ResilientProvider
 from .roles import STUDENT_PROFILES
 from .service import ClassroomService, SessionClosedError, SessionNotFoundError
 
@@ -45,6 +45,8 @@ service = ClassroomService(Database(DB_PATH), ResilientProvider(primary=ollama))
 def run_evaluation_job(request: EvaluationJobRequest, progress) -> dict:
     if request.provider == "mock":
         provider = MockProvider()
+    elif request.provider == "gemini":
+        provider = GeminiProvider(model=request.model)
     else:
         provider = OllamaProvider(
             base_url=ollama.base_url,
@@ -82,12 +84,15 @@ class CreateSessionRequest(BaseModel):
 class TeacherMessageRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     model: str | None = Field(default=None, min_length=1, max_length=100)
+    provider: Literal["ollama", "mock"] | None = None
+    interaction: Literal["standard", "auto", "ask_teacher", "ask_peer"] = "standard"
+    hint_id: Literal["opening", "clarify", "evidence", "counterexample", "peer", "wait", "redirect", "explain", "check"] | None = None
 
 
 class EvaluationCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["mock", "ollama"]
+    provider: Literal["mock", "ollama", "gemini"]
     suite: Literal["baseline", "holdout"] = "baseline"
     model: str | None = Field(default=None, min_length=1, max_length=100)
     repeats: int = Field(default=1, ge=1, le=100)
@@ -107,6 +112,11 @@ class EvaluationReviewRequest(BaseModel):
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/guide", include_in_schema=False)
+def guide_page() -> FileResponse:
+    return FileResponse(STATIC_DIR / "guide.html")
 
 
 @app.get("/evaluations", include_in_schema=False)
@@ -157,6 +167,13 @@ def _legacy_detail(report: dict) -> dict:
 
 @app.post("/api/evaluations", status_code=202)
 def create_evaluation(payload: EvaluationCreateRequest) -> dict:
+    if payload.provider == "gemini":
+        if payload.model not in (None, GeminiProvider.default_model):
+            raise HTTPException(status_code=422, detail="Gemini 評測僅使用指定的免費方案模型")
+        try:
+            payload.model = GeminiProvider().model
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="請先設定 GEMINI_API_KEY") from exc
     if payload.provider == "mock" and payload.model is not None:
         raise HTTPException(status_code=422, detail="Mock 評測不接受模型名稱")
     if payload.provider == "ollama":
@@ -281,29 +298,44 @@ def get_session(session_id: str) -> dict:
 def send_message(session_id: str, payload: TeacherMessageRequest) -> dict:
     try:
         selected_provider = None
-        if payload.model:
+        if payload.provider == "mock":
+            if payload.model:
+                raise ValueError("mock 模擬模式不能指定 Ollama 模型")
+            selected_provider = MockProvider()
+        elif payload.model:
             try:
                 installed_names = {item["name"] for item in ollama.installed_models()}
             except RuntimeError as exc:
+                if payload.provider == "ollama":
+                    raise HTTPException(status_code=503, detail="Ollama 無法連線，請啟動後重試。") from exc
                 raise ValueError("Ollama 無法取得模型清單") from exc
             if payload.model not in installed_names:
                 raise ValueError(f"模型未安裝或不可用：{payload.model}")
-            selected_provider = ResilientProvider(
-                primary=OllamaProvider(
-                    base_url=ollama.base_url,
-                    model=payload.model,
-                    timeout=ollama.timeout,
-                )
+            primary = OllamaProvider(
+                base_url=ollama.base_url,
+                model=payload.model,
+                timeout=ollama.timeout,
             )
+            selected_provider = primary if payload.provider == "ollama" else ResilientProvider(primary=primary)
+        elif payload.provider == "ollama":
+            selected_provider = ollama
         return service.send_teacher_message(
             session_id,
             payload.message,
             provider=selected_provider,
+            interaction=payload.interaction,
+            hint_id=payload.hint_id,
         )
+    except TurnConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到課堂") from exc
     except SessionClosedError as exc:
         raise HTTPException(status_code=409, detail="課堂已結束") from exc
+    except RuntimeError as exc:
+        if payload.provider != "ollama":
+            raise
+        raise HTTPException(status_code=503, detail="Ollama 生成失敗，請確認模型或連線後重試。") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

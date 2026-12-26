@@ -1,14 +1,30 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from .behavior import DENSITY_TERMS, classify_teacher_move, is_followup_question
 from .db import Database
+from .dialogue import decide, teacher_requests_silence
 from .engagement import update_engagement_after_response
-from .learning import confirm_learning_from_response, stage_teacher_evidence
-from .llm import LLMProvider, ResilientProvider
+from .learning import confirm_learning_from_response, mentions_density_formula, stage_teacher_evidence
+from .llm import INTERACTION_PROMPT_VERSION, LLMProvider, ResilientProvider
 from .models import StudentProfile, StudentState
 from .roles import PROFILES_BY_ID, STUDENT_PROFILES
+
+
+def question_target(text: str, speaker_id: str) -> str | None:
+    """Route only a direct question addressed to one identifiable listener."""
+    if not re.search(r"[？?]", text):
+        return None
+    names = "|".join(re.escape(p.name) for p in STUDENT_PROFILES)
+    addresses = re.findall(rf"(?:^|[。！!，,；;])\s*(?:欸[，, ]*)?(老師|{names})[，,：:、\s][^。！!？?]*[？?]", text)
+    if len(set(addresses)) != 1:
+        return None
+    if addresses[0] == "老師":
+        return "teacher"
+    return next((p.id for p in STUDENT_PROFILES if p.name == addresses[0] and p.id != speaker_id), None)
 
 
 class SessionNotFoundError(LookupError):
@@ -77,6 +93,9 @@ class ClassroomService:
         session_id: str,
         message: str,
         provider: LLMProvider | None = None,
+        *,
+        interaction: str = "standard",
+        hint_id: str | None = None,
     ) -> dict:
         session = self._require_session(session_id)
         if session["status"] != "active":
@@ -85,31 +104,144 @@ class ClassroomService:
         if not message:
             raise ValueError("教師發言不可為空白")
 
-        turn = self.database.next_turn_number(session_id)
+        if interaction not in ("standard", "auto", "ask_teacher", "ask_peer"):
+            raise ValueError("未知的互動模式")
+        history = self.database.list_events(session_id)
+        last = history[-1] if history else None
+        turn = last["turn_number"] + 1 if last else 1
         states = self.database.get_states(session_id)
         profile = self._choose_student(message, states, turn)
-        state = states[profile.id]
-
-        staged_learning = stage_teacher_evidence(state, profile, message)
-        self.database.add_event(
-            session_id,
-            turn,
-            "teacher",
-            None,
-            message,
-            {"learning_update": staged_learning},
-            self.now(),
-        )
+        pending = last and last["metadata"].get("interaction") == "ask_teacher"
+        teacher_meta = {}
+        if hint_id:
+            teacher_meta["hint_id"] = hint_id
+        mode = interaction
+        partner = None
+        if pending:
+            named = any(p.name in message for p in STUDENT_PROFILES)
+            if not named or profile.id == last["speaker_id"]:
+                profile = PROFILES_BY_ID[last["speaker_id"]]
+                mode = "teacher_followup"
+                teacher_meta["reply_to_event_id"] = last["id"]
+            else:
+                mode = "standard"
+            teacher_meta["target_id"] = profile.id
+        elif mode == "auto" and last and last["speaker_type"] == "student" and is_followup_question(message):
+            profile = PROFILES_BY_ID[last["speaker_id"]]
+            teacher_meta.update(reply_to_event_id=last["id"], target_id=profile.id)
+            mode = "student_followup"
+        elif mode == "auto" and re.search(r"(?:想|要|可以)(?:問|提問)|有什麼問題", message):
+            mode = "ask_peer" if "同學" in message else "ask_teacher"
+        elif mode == "auto" and any(p.name in message for p in STUDENT_PROFILES) and not any(
+            mark in message for mark in ("？", "?", "說說看", "回答")
+        ):
+            if (any(term in message for term in DENSITY_TERMS) and profile.id in ("active", "typical")
+                    and classify_teacher_move(message) != "lesson_topic"):
+                mode = "ask_teacher"
+        if interaction != "standard":
+            directed = profile.id if mode != "auto" or any(p.name in message for p in STUDENT_PROFILES) else None
+            if interaction == "auto" and teacher_requests_silence(message):
+                directed = None
+            decision = decide(
+                states, message, turn, directed_id=directed,
+                directed_intent="question" if mode in ("ask_teacher", "ask_peer") else "answer",
+                directed_reason="接續上一輪" if pending or mode == "student_followup" else "教師點名或指定互動",
+            )
+            teacher_meta["dialogue"] = decision
+            if decision["selected_id"] is None:
+                teacher_meta["interaction"] = "class_silence"
+                self.database.commit_turn(session_id, turn, [
+                    dict(speaker_type="teacher", speaker_id=None, content=message,
+                         metadata=teacher_meta, created_at=self.now())
+                ], [])
+                return self.snapshot(session_id)
+            profile = PROFILES_BY_ID[decision["selected_id"]]
+            if not directed and mode == "auto":
+                intent = decision["candidates"][profile.id]["intent"]
+                mode = {"question": "ask_teacher", "rebuttal": "rebuttal"}.get(intent, "auto")
+        if mode == "ask_peer":
+            candidates = [p for p in STUDENT_PROFILES if p.id != profile.id]
+            partner = min(
+                candidates, key=lambda p: (states[p.id].participation_count, states[p.id].last_spoke_turn)
+            ).name
+        elif mode == "ask_teacher":
+            partner = "老師"
         selected_provider = provider or self.provider
-        reply = selected_provider.reply(
-            profile, state, message, session["topic"], session["objective"]
+        public_formula = next(
+            (event["content"] for event in reversed(history) if mentions_density_formula(event["content"])),
+            "",
         )
+        state = states[profile.id]
+        state.public_formula = public_formula
+        if mode == "ask_peer" and history:
+            state.recent_public_question = next(
+                (e["content"] for e in reversed(history) if e["speaker_type"] == "teacher"), ""
+            )
+        staged_learning = stage_teacher_evidence(state, profile, message)
+        teacher_meta["learning_update"] = staged_learning
+        events = [dict(speaker_type="teacher", speaker_id=None, content=message,
+                       metadata=teacher_meta, created_at=self.now())]
+        student = self._student_event(session, turn, profile, state, message, selected_provider,
+                                      staged_learning, mode, partner)
+        events.append(student)
+        speakers = [state]
+        target = student["metadata"].get("target_id")
+        peer_mode = "peer_reply"
+        if interaction != "standard":
+            closed = None
+            if target == "teacher":
+                closed = "等待教師回答"
+            elif mode in ("student_followup", "teacher_followup") or interaction != "auto":
+                closed = "本輪交還教師"
+            elif student["metadata"]["behavior_type"] == "silent":
+                closed = "沒有公開發言可接續"
+            directed = target if target and target != "teacher" else None
+            decision = decide(
+                states, student["content"], turn, speaker_id=profile.id, directed_id=directed,
+                directed_reason="同學直接提問", closed_reason=closed if not directed else None,
+            )
+            student["metadata"]["dialogue"] = decision
+            target = decision["selected_id"]
+            if target and not directed:
+                intent = decision["candidates"][target]["intent"]
+                peer_mode = "peer_rebuttal" if intent == "rebuttal" else "peer_question"
+        if target and target != "teacher":
+            peer = PROFILES_BY_ID[target]
+            peer_state = states[target]
+            peer_state.public_formula = message if mentions_density_formula(message) else public_formula
+            peer_state.recent_public_question = state.recent_public_question or message
+            answer = self._student_event(session, turn, peer, peer_state, student["content"],
+                                         selected_provider, {}, peer_mode, profile.name)
+            answer["metadata"]["target_id"] = profile.id
+            answer["metadata"]["dialogue"] = decide(
+                states, answer["content"], turn, speaker_id=peer.id, closed_reason="本輪同儕接話已達上限"
+            )
+            events.append(answer)
+            speakers.append(peer_state)
+        self.database.commit_turn(session_id, turn, events, speakers)
+        return self.snapshot(session_id)
+
+    def _student_event(self, session, turn, profile, state, message, provider, evidence, mode, partner):
+        args = (profile, state, message, session["topic"], session["objective"])
+        if mode == "standard":
+            reply = provider.reply(*args)
+        else:
+            reply = provider.reply(*args, interaction=mode, partner=partner)
+        incoming = {"role": "user", "content": message}
+        if mode.startswith("peer_"):
+            incoming.update(speaker_type="student", speaker_name=partner)
+        action = mode if mode.startswith("peer_") or mode in ("rebuttal", "teacher_followup", "student_followup") else "answer"
+        target = None
+        if mode in ("auto", "ask_teacher", "ask_peer", "rebuttal"):
+            target = question_target(reply.response, profile.id)
+            if target:
+                action = "ask_teacher" if target == "teacher" else "ask_peer"
         learning_update = confirm_learning_from_response(
             state,
             profile,
-            staged_learning,
+            evidence,
             reply.response,
-            response_eligible=not reply.guarded and not reply.fallback_used,
+            response_eligible=not target and not mode.startswith("peer_") and not reply.guarded and not reply.fallback_used,
             confirmation_source=reply.provider,
         )
         turn_engagement = (
@@ -129,18 +261,18 @@ class ClassroomService:
         state.last_spoke_turn = turn
         state.memory.extend(
             [
-                {"role": "user", "content": message},
+                incoming,
                 {"role": "assistant", "content": reply.response},
             ]
         )
-        self.database.save_state(session_id, state)
-        self.database.add_event(
-            session_id,
-            turn,
-            "student",
-            profile.id,
-            reply.response,
-            {
+        return dict(
+            speaker_type="student",
+            speaker_id=profile.id,
+            content=reply.response,
+            metadata={
+                "interaction": action,
+                "target_id": target,
+                "interaction_prompt_version": INTERACTION_PROMPT_VERSION if mode != "standard" else None,
                 "emotion": reply.emotion,
                 "provider": reply.provider,
                 "model": reply.model,
@@ -158,9 +290,8 @@ class ClassroomService:
                 "engagement_update": engagement_update,
                 "learning_update": learning_update,
             },
-            self.now(),
+            created_at=self.now(),
         )
-        return self.snapshot(session_id)
 
     def finish_session(self, session_id: str) -> dict:
         self._require_session(session_id)

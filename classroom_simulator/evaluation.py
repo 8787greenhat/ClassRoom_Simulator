@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import statistics
 import time
@@ -8,11 +9,20 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
+from uuid import uuid4
 
 from .learning import ensure_concept_state
-from .llm import DENSITY_PROMPT_VERSION, LLMProvider, MockProvider, OllamaProvider
+from .llm import DENSITY_PROMPT_VERSION, GeminiProvider, LLMProvider, MockProvider, OllamaProvider
 from .models import StudentState
 from .roles import PROFILES_BY_ID
+
+
+def evaluation_batch_id() -> str:
+    digest = hashlib.sha256()
+    for source in sorted(Path(__file__).parent.glob("*.py")):
+        digest.update(source.name.encode() + b"\0" + source.read_bytes() + b"\0")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{DENSITY_PROMPT_VERSION}-{digest.hexdigest()[:10]}-{stamp}-{uuid4().hex[:6]}"
 
 
 @dataclass(frozen=True)
@@ -131,10 +141,12 @@ def build_human_review(source_category: str, raw_response: str | None) -> dict:
 def response_source(provider_name: str, guarded: bool, fallback_possible: bool = False) -> str:
     if guarded or provider_name.endswith("-guarded"):
         return "guarded"
-    if provider_name == "ollama-retried":
+    if provider_name in ("ollama-retried", "gemini-retried"):
         return "retried"
     if provider_name == "ollama":
         return "raw_ollama"
+    if provider_name == "gemini":
+        return "raw_gemini"
     if provider_name == "mock" and fallback_possible:
         return "fallback"
     return "mock"
@@ -259,7 +271,14 @@ def evaluate_provider(
         )
 
     provider_config = {"name": provider.name}
-    if isinstance(provider, OllamaProvider):
+    if isinstance(provider, GeminiProvider):
+        provider_config.update(
+            model=provider.model,
+            temperature=provider.temperature,
+            max_output_tokens=provider.max_output_tokens,
+            request_interval_seconds=provider.request_interval_seconds,
+        )
+    elif isinstance(provider, OllamaProvider):
         provider_config.update(
             {
                 "model": provider.model,
@@ -278,6 +297,7 @@ def evaluate_provider(
 
     return {
         "report_schema_version": "2.0",
+        "batch_id": evaluation_batch_id(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "evaluator_version": EVALUATOR_VERSION,
         "prompt_version": DENSITY_PROMPT_VERSION,
@@ -306,16 +326,23 @@ def evaluate_provider(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate student-role consistency.")
-    parser.add_argument("--provider", choices=("mock", "ollama"), default="mock")
+    parser.add_argument("--provider", choices=("mock", "ollama", "gemini"), default="gemini")
     parser.add_argument("--suite", choices=tuple(SCENARIO_SUITES), default="baseline")
-    parser.add_argument("--model", help="Ollama model name; defaults to OLLAMA_MODEL.")
+    parser.add_argument("--model", help="Override the provider's default model.")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--output", type=Path, help="Write the complete JSON report to this path.")
     args = parser.parse_args()
 
-    provider: LLMProvider = (
-        MockProvider() if args.provider == "mock" else OllamaProvider(model=args.model)
-    )
+    provider: LLMProvider
+    if args.provider == "gemini":
+        try:
+            provider = GeminiProvider(model=args.model)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.provider == "ollama":
+        provider = OllamaProvider(model=args.model)
+    else:
+        provider = MockProvider()
     report = evaluate_provider(
         provider,
         scenarios=SCENARIO_SUITES[args.suite],

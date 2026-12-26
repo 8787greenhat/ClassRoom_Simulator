@@ -99,6 +99,13 @@ class BehaviorPlanningTests(unittest.TestCase):
         self.assertIn("密度的意思", plan.response_focus)
         self.assertIn("質量相同", plan.forbidden_assumptions)
 
+    def test_everyday_rephrasing_redirects_a_distracted_student(self):
+        profile = PROFILES_BY_ID["distracted"]
+        state = StudentState("distracted", participation_count=1)
+        plan = build_behavior_plan(profile, state, "小宇，我再講一次，橡皮擦切半後拿起來比較重還是比較輕？")
+        self.assertEqual(plan.behavior_type, "redirected")
+        self.assertEqual(plan.teacher_move, "weight_comparison")
+
     def test_examples_are_filtered_to_current_teacher_move(self):
         examples = response_examples_for("distracted", "definition")
 
@@ -127,6 +134,11 @@ class BehaviorPlanningTests(unittest.TestCase):
 
         self.assertEqual(failures, [])
 
+    def test_equal_measurements_allow_comparison_without_reusing_old_objects(self):
+        question = "兩個東西都重十二克，一個三立方公分，一個六立方公分，哪個比較密？"
+        self.assertEqual(teacher_alignment_failures(question, "comparison", "質量相同，三立方公分的比較密。"), [])
+        self.assertIn("unintroduced_material", teacher_alignment_failures(question, "comparison", "木頭三立方公分，鐵六立方公分。"))
+
     def test_explicit_same_mass_condition_allows_comparison_answer(self):
         failures = teacher_alignment_failures(
             "質量相同時要怎麼比較密度？",
@@ -148,6 +160,35 @@ class BehaviorPlanningTests(unittest.TestCase):
         self.assertIn("維持目前理由", plan.intent)
         self.assertEqual(plan.misconception, profile.misconception)
 
+    def test_reserved_followup_uses_latest_teacher_comparison_not_student_guess(self):
+        question = "小晴，甲是 12 公克、乙是 8 公克，哪個比較密？"
+        state = StudentState(role_id="reserved", misconception_strength=1, participation_count=1, memory=[
+            {"role": "user", "content": "小晴，剛才怎麼切的？"},
+            {"role": "assistant", "content": "切成兩半。"},
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": "乙比較重吧？"},
+        ])
+        plan = build_behavior_plan(PROFILES_BY_ID["reserved"], state, "小晴，你卡在哪一步？")
+        self.assertIn(question, plan.response_focus)
+        self.assertNotIn("乙比較重吧", plan.response_focus)
+        self.assertNotIn("切成兩半", plan.response_focus)
+        self.assertIsNone(plan.misconception)
+        self.assertGreater(state.misconception_beliefs["smaller_piece_less_dense"], 0)
+
+    def test_reserved_cutting_question_keeps_cutting_belief_available(self):
+        profile = PROFILES_BY_ID["reserved"]
+        plan = build_behavior_plan(profile, StudentState(role_id="reserved", misconception_strength=1), "小晴，切成小塊後密度會變嗎？")
+        self.assertEqual(plan.misconception, profile.misconception)
+
+    def test_misconception_responds_to_reason_request_without_requiring_counterexample(self):
+        profile = PROFILES_BY_ID["misconception"]
+        state = StudentState(role_id=profile.id, misconception_strength=3)
+        for question in ("小哲，比較重就一定比較密嗎？", "小哲，你怎麼判斷？"):
+            plan = build_behavior_plan(profile, state, question)
+            self.assertNotIn("反例", plan.intent)
+            self.assertNotIn("反例", "".join(plan.required_meanings))
+        self.assertIn("判斷", plan.intent)
+
     def test_plan_exposes_concept_state_and_names_weak_concepts(self):
         profile = PROFILES_BY_ID["typical"]
         state = StudentState(
@@ -167,7 +208,8 @@ class BehaviorPlanningTests(unittest.TestCase):
 
         self.assertEqual(plan.concept_mastery["density_ratio"], 0)
         self.assertEqual(plan.misconception_beliefs["heavier_means_denser"], 1)
-        self.assertIn("密度是質量與體積的比值", plan.understanding)
+        self.assertIn("密度的計算方式", plan.understanding)
+        self.assertNotIn("比值", plan.understanding)
         self.assertIn("attention", plan.engagement_state)
 
     def test_low_willingness_can_produce_visible_silence(self):

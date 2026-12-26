@@ -2,9 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
+from pathlib import Path
+from urllib.parse import quote
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from .behavior import (
     BEHAVIOR_INSTRUCTIONS,
@@ -12,26 +21,47 @@ from .behavior import (
     contextual_fallback_response,
     enforce_behavior_consistency,
     plan_student_behavior,
+    redirected_response,
     response_examples_for,
     teacher_alignment_failures,
 )
-from .learning import classify_student_demonstration, classify_teacher_evidence
+from .dialogue import weight_claim
+from .learning import (
+    can_state_formula,
+    classify_student_demonstration,
+    classify_teacher_evidence,
+    mentions_density_formula,
+)
 from .models import AgentReply, StudentProfile, StudentState
 
 
-DENSITY_KNOWLEDGE = """
-課程範圍：國中自然科「密度」。
-- 密度 = 質量 / 體積，常用單位為 g/cm³ 或 kg/m³。
-- 同一種均勻材料在相同條件下，切割前後密度不因大小改變。
-- 質量大不代表密度一定大；必須同時考慮體積。
-- 學生可以犯角色指定的錯誤，但不得引入範圍外的虛構事實。
-""".strip()
+def _knowledge_instruction(state: StudentState, message: str) -> str:
+    if state.concept_mastery["density_ratio"] >= 2:
+        return "你學過密度＝質量÷體積。只有問題需要時才提到算法。"
+    if mentions_density_formula(message):
+        return "剛才有人提到算法。你可以試著理解或追問，聽過仍可能不懂。"
+    if state.public_formula:
+        return f"課堂上曾有人說過「{state.public_formula}」。這是聽到的說法，依你的程度判斷是否相信或追問。"
+    return "先備知識有限，尚未學過密度的算法。"
 
-DENSITY_PROMPT_VERSION = "density-v4.6"
+DENSITY_PROMPT_VERSION = "density-v4.13.1"
+INTERACTION_PROMPT_VERSION = "density-interaction-v3.3"
 
 INVALID_STUDENT_RESPONSES = frozenset(
     {"學生發言", "學生回答", "請填入學生發言", "response", "學生的回答"}
 )
+
+
+class InvalidStudentOutput(RuntimeError):
+    """An HTTP response arrived, but the model supplied no usable student utterance."""
+
+
+def _utterance_key(text: str) -> str:
+    return re.sub(r"[\s，,。！!？?…、.]+", "", text)
+
+
+def lesson_topic_name(topic: str) -> str:
+    return topic.replace(":", "：").rsplit("：", 1)[-1].strip() or topic
 
 
 def normalize_student_response(response: str) -> str:
@@ -62,11 +92,11 @@ def enforce_response_length(response: str, max_chars: int = 45) -> tuple[str, bo
     return shortened, True
 
 ROLE_BEHAVIOR_RULES = {
-    "active": "理解後要追問原因、條件或生活應用，不要只重複教師的句子。",
+    "active": "從當輪的物件、手感或生活經驗追問一件事。教師當輪談到單位或換算時，才追問換算。",
     "typical": "如果還不懂，要指出卡住的概念；不要為了配合教師而假裝完全理解。",
-    "misconception": "迷思強度大於等於 2 時，通常維持『比較重通常就比較密』的想法並要求具體反例；只有教師提供針對迷思的概念證據並要求你用自己的話檢核時，才嘗試自行解釋，不可只說同意或道謝。",
-    "reserved": "即使想到答案，也先用不確定、簡短的語氣回答，避免像熟練學生直接下結論。",
-    "distracted": "若教師只問你有沒有在聽、卻沒有重述具體題目，要承認沒跟上並請教師重述；不可自行猜題或假裝聽懂。",
+    "misconception": "迷思強度大於等於 2 時，維持『比較重通常就比較密』的想法。初答只說一個直覺，先停下來。老師問怎麼判斷時，說出你用的線索就好。教師提供針對迷思的證據並要求你用自己的話檢核時，才嘗試修正想法。",
+    "reserved": "用簡短、沒把握的口吻回答。比較兩個物件時，先在心裡對照各自的數字，分清哪個較重、哪個體積較大，數字一樣就說一樣。只說自己看得出的一點或卡住的步驟。老師追問時沿用原題，沒有提到的操作別自行加上。",
+    "distracted": "突然被點名而沒跟上時，可以先停一下或短短支吾，再請教師重說。教師重述具體問題後，從剛聽到的一個線索開始回答。",
 }
 
 
@@ -145,6 +175,9 @@ class LLMProvider(ABC):
         teacher_message: str,
         topic: str,
         objective: str,
+        *,
+        interaction: str = "standard",
+        partner: str | None = None,
     ) -> AgentReply:
         raise NotImplementedError
 
@@ -211,7 +244,12 @@ class OllamaProvider(LLMProvider):
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = json.loads(response.read().decode("utf-8"))
             content = json.loads(body["message"]["content"])
-            text = normalize_student_response(str(content.get("response", "")))
+            if not isinstance(content, dict) or not isinstance(content.get("response"), str):
+                raise InvalidStudentOutput("Ollama 回答缺少學生發言")
+            try:
+                text = normalize_student_response(content["response"])
+            except ValueError as exc:
+                raise InvalidStudentOutput(str(exc)) from exc
             emotion = str(content.get("emotion", "neutral"))
             return text, emotion
         except (OSError, urllib.error.URLError, KeyError, ValueError, json.JSONDecodeError) as exc:
@@ -226,7 +264,17 @@ class OllamaProvider(LLMProvider):
         teacher_move: str,
         response: str,
         emotion: str,
+        topic: str,
+        interaction: str,
+        partner: str | None,
+        intent: str,
     ) -> tuple[str, str, list[str]]:
+        if teacher_move == "lesson_topic" and behavior_type == "on_task":
+            unit = lesson_topic_name(topic)
+            if unit not in response or mentions_density_formula(response) or any(
+                mark in response for mark in ("？", "?", "公式", "質量", "體積", "比值", "除以", "單位")
+            ):
+                return enforce_response_length(f"今天要上{unit}。")[0], "neutral", ["missed_lesson_topic"]
         text, guarded_emotion, role_guarded = enforce_role_consistency(
             profile,
             state,
@@ -239,6 +287,7 @@ class OllamaProvider(LLMProvider):
             behavior_type,
             text,
             guarded_emotion,
+            teacher_message,
         )
         if behavior_guarded:
             reasons.append("behavior_consistency")
@@ -253,13 +302,65 @@ class OllamaProvider(LLMProvider):
         if alignment_failures:
             reasons.extend(alignment_failures)
             text, guarded_emotion = contextual_fallback_response(profile.id, teacher_move)
+            if "reversed_mass_readings" in reasons or "missed_observation" in reasons:
+                text = "我不太確定，能再看一下秤上的數字嗎？"
+            if "unintroduced_material" in reasons:
+                text = "我有點搞混了，這題是要看哪個占的空間比較小嗎？"
+        if interaction in ("peer_rebuttal", "rebuttal") and weight_claim(teacher_message) is True:
+            assertion = response.rstrip("？?")
+            if weight_claim(assertion) is True or re.search(r"比較密.{0,8}因為.{0,6}比較重", assertion):
+                reasons.append("repeats_disputed_claim")
+                text, guarded_emotion = "可是如果那塊比較大，拿起來重也不一定比較密吧？", "confused"
+        if interaction.startswith("peer_") or interaction in ("teacher_followup", "student_followup"):
+            question = re.split(r"[,，]", teacher_message)[-1]
+            question = _utterance_key(question).rstrip("嗎呢")
+            answer = _utterance_key(response).replace("會不會", "會")
+            if len(question) >= 4 and question in answer and response.endswith(("？", "?")):
+                reasons.append("repeated_question")
+                text = "我還沒想好，這裡我有點卡住。"
+                guarded_emotion = "confused"
+        if interaction in ("auto", "student_followup", "teacher_followup") and behavior_type == "on_task":
+            current = _utterance_key(response)
+            if len(current) >= 5 and any(
+                item["role"] == "assistant" and _utterance_key(item["content"]) == current
+                for item in state.memory[-6:]
+            ):
+                reasons.append("repeated_answer")
+                text = "我還沒想好怎麼說。"
+                guarded_emotion = "confused"
+        if intent in response or any(marker in response for marker in (
+            "本輪行為", "行為規劃", "本輪意圖", "互動優先指示", "先說我觀察到的", "別急著計算公式",
+            "只用生活經驗", "先停在你", "說一個猜想", "先備知識", "尚未學過密度的算法", "不知道或不確定",
+            "切完會怎樣的直覺", "切了會怎樣的直覺", "說出一個你", "先說你", "只說切完",
+        )):
+            reasons.append("reads_internal_instructions")
+            text, guarded_emotion = "我還不太確定。", "confused"
+        if interaction in ("ask_peer", "ask_teacher", "peer_question") and partner and behavior_type == "on_task":
+            if not text.startswith((f"{partner}，", f"{partner},")) or not text.endswith(("？", "?")):
+                reasons.append("wrong_question_target")
+                if text.endswith(("？", "?")) and len(text) <= 45 - len(partner) - 1 and not re.search(r"老師|小[安明哲晴宇]", text):
+                    text = f"{partner}，{text}"
+                else:
+                    text = (f"{partner}，你也是不知道要先看哪個嗎？" if interaction == "peer_question"
+                            else f"{partner}，你覺得剛才那個例子該怎麼看？")
+                guarded_emotion = "curious"
+        if not can_state_formula(state, teacher_message) and (
+            mentions_density_formula(response) or mentions_density_formula(text)
+        ):
+            reasons.append("premature_formula")
+            if mentions_density_formula(text):
+                if interaction in ("ask_peer", "ask_teacher", "peer_question") and partner:
+                    text = f"{partner}，你覺得要先看哪個？"
+                    guarded_emotion = "curious"
+                else:
+                    text, guarded_emotion = contextual_fallback_response(profile.id, teacher_move)
         return text, guarded_emotion, reasons
 
     @staticmethod
     def _attempt(
         number: int,
-        response: str,
-        emotion: str,
+        response: str | None,
+        emotion: str | None,
         failures: list[str],
     ) -> dict:
         return {
@@ -269,59 +370,104 @@ class OllamaProvider(LLMProvider):
             "validation_failures": list(failures),
         }
 
-    def reply(self, profile, state, teacher_message, topic, objective) -> AgentReply:
+    def reply(self, profile, state, teacher_message, topic, objective, *, interaction="standard", partner=None) -> AgentReply:
         plan = build_behavior_plan(profile, state, teacher_message)
         behavior_type = plan.behavior_type
         matching_examples = response_examples_for(profile.id, plan.teacher_move)
         examples = "\n".join(
             f"- 教師：{example.teacher}\n  學生：{example.student}"
+            + (f"\n  教師追問：{example.followup[0]}\n  學生：{example.followup[1]}" if example.followup else "")
             for example in matching_examples
         ) or "- 本題型沒有角色示例；只依教師當輪問題與行為規劃回答。"
-        plan_json = json.dumps(plan.to_dict(), ensure_ascii=False)
+        plan_summary = f"{plan.understanding}。{plan.intent}。{plan.response_focus}"
+        misconception = profile.misconception
+        if profile.id == "reserved":
+            misconception = plan.misconception
         system_prompt = f"""
 你正在扮演國中學生「{profile.name}」，不可用教師或 AI 助理口吻回答。
 個性：{profile.personality}
 程度：{profile.ability_level}
 參與程度：{profile.participation_level}
 說話方式：{profile.speaking_style}
-指定迷思：{profile.misconception or '無固定迷思'}
+指定迷思：{misconception or '本輪無指定迷思'}
 目前迷思強度：{state.misconception_strength}/3。
 此角色本輪行為規則：{ROLE_BEHAVIOR_RULES[profile.id]}
 本輪預期行為類型：{behavior_type}
 本輪行為指示：{BEHAVIOR_INSTRUCTIONS[behavior_type]}
-本輪結構化行為規劃（幕後決策，不可逐字複述）：{plan_json}
+本輪結構化行為規劃（幕後決策，不可逐字複述）：{plan_summary}
 
 這些是口吻與推理方式示例，不是固定答案，不可逐字照抄：
 {examples}
 
-{DENSITY_KNOWLEDGE}
+{_knowledge_instruction(state, teacher_message)}
 
 規則：
-1. 回答必須像學生現場發言，只說一句、25 至 40 個中文字，絕對不可超過 45 字。
+1. 只接當輪教師的話，說到自己目前想到的地方就停，最多 45 字。抓到一個現象就可以先說那一點；已想通的也能直接答清楚。老師問理由時，再依自己的理解解釋。記得前輪已說過的想法。示例中的追問是下一輪，這次只輸出學生這一輪的話。
 2. 迷思強度大於 0 時，不可因教師一次簡單提示就立刻完全改口。
 3. 可以表示困惑、追問或反駁，但不要討好教師或評價教師表現。
 4. 只輸出 JSON：{{"response":"實際的一句學生回答","emotion":"neutral|confused|curious|confident"}}；不可把「學生發言／學生回答」當成答案。
+5. 教師接著問「為什麼」「怎麼想」或「卡在哪一步」時，先接自己上一句，交代一個具體理由或卡住的步驟。沿用當輪或上一輪的物件、數字和操作。教師明確請你另舉生活例子時，可以換物件，但例子須保留原本要比較的關係。
+6. 比較時先看教師給的資料再說哪個較重或較大；就算把密度推錯，也不要把眼前看得出的數字講反。若算不出來，可以只說自己想先比什麼。
 """.strip()
         memory = state.memory[-6:]
+        speaker = "教師"
+        instruction = ""
+        if interaction in ("ask_teacher", "ask_peer"):
+            instruction = (
+                f"這輪你主動向{partner}提問。你是{profile.name}，對方是{partner}。用「{partner}，」開頭，"
+                "從剛才的課堂內容挑一個你真的想問的地方，問一句，以問號結尾。"
+            )
+        elif interaction.startswith("peer_"):
+            speaker = f"同學{partner}"
+            instruction = {
+                "peer_reply": "直接用自己的理解回答同學一句。只說你會對同學講的話。",
+                "peer_rebuttal": "你對同學的說法有不同看法。直接說出哪一點你不同意，給一個理由就停。",
+                "peer_question": f"用「{partner}，」開頭，問同學一個你也想釐清的問題，以問號結尾。",
+            }[interaction]
+        elif interaction == "rebuttal":
+            instruction = "老師的說法跟你原本的想法有衝突。用自己的話提出一個疑問或反例，保留你原本的理解。"
+        elif interaction in ("teacher_followup", "student_followup"):
+            instruction = ("老師正在接續你上一句話。先看老師這次是在追問理由還是補充說明。"
+                           "追問時說出你剛才的判斷依據，說明後則說出新的理解或疑問。不要重複上一句。"
+                           "若老師剛重述題目，現在就試著答題，猜一個結果也可以。")
+        elif interaction == "auto":
+            instruction = "老師問具體問題時，先回答那個問題。若有疑問，接著才向老師或同學提問。"
+        if interaction in ("auto", "teacher_followup", "student_followup") and plan.teacher_move == "weight_comparison":
+            instruction = "回答誰比較重或輕。題目有秤的讀數時，只比克數。沒有讀數時可以猜。"
+        if "切" in teacher_message and "會變" in teacher_message and behavior_type == "hesitant":
+            instruction = "你拿著切成兩半的東西，心裡在猶豫。可以只說一小句。"
+        if plan.teacher_move == "lesson_topic":
+            instruction = "只說今天要上的單元名稱。"
+        if interaction in ("auto", "standard") and "克" in teacher_message and "發現什麼" in teacher_message:
+            instruction = "先指出前後哪個數字變了，或說出一個你看不懂的地方。"
+        if state.recent_public_question:
+            system_prompt += f"\n這輪大家正在討論的題目：{state.recent_public_question}"
+        if "看到什麼" in teacher_message and "克" in teacher_message:
+            instruction = "先講一個你從秤上數字看出的差別，或說明你看不懂哪個數字。"
+        if instruction:
+            system_prompt += f"\n本輪互動優先指示：{instruction}"
         messages = [{"role": "system", "content": system_prompt}]
         for item in memory:
-            messages.append({"role": item["role"], "content": item["content"]})
+            content = item["content"]
+            if item.get("speaker_type") == "student":
+                content = f"同學{item['speaker_name']}說：{content}"
+            messages.append({"role": item["role"], "content": content})
         messages.append(
             {
                 "role": "user",
-                "content": f"教學主題：{topic}\n教學目標：{objective}\n教師剛才說：{teacher_message}",
+                "content": f"教學主題：{topic}\n{speaker}剛才說：{teacher_message}",
             }
         )
-        raw_response, raw_emotion = self._chat(messages)
-        guarded_text, guarded_emotion, first_failures = self._apply_guards(
-            profile,
-            state,
-            teacher_message,
-            behavior_type,
-            plan.teacher_move,
-            raw_response,
-            raw_emotion,
-        )
+        try:
+            raw_response, raw_emotion = self._chat(messages)
+        except InvalidStudentOutput:
+            raw_response, raw_emotion = None, None
+            first_failures = ["invalid_response"]
+        else:
+            guarded_text, guarded_emotion, first_failures = self._apply_guards(
+                profile, state, teacher_message, behavior_type, plan.teacher_move,
+                raw_response, raw_emotion, topic, interaction, partner, plan.intent,
+            )
         attempts = [self._attempt(1, raw_response, raw_emotion, first_failures)]
         if not first_failures:
             return AgentReply(
@@ -336,6 +482,18 @@ class OllamaProvider(LLMProvider):
             )
 
         feedback = {
+            "premature_formula": "還沒學到算法，請只說一個觀察、猜想或疑問",
+            "reversed_mass_readings": "剛才把秤上的讀數看反了，請重新看每個物件的克數",
+            "missed_observation": "先提一個你看到的數字或比較結果",
+            "unintroduced_material": "這一題沒有指明材料，請用題目提供的體積來稱呼物件",
+            "repeats_disputed_claim": "你原本不同意只看重量，請說出你在意的另一個條件",
+            "reads_internal_instructions": "直接說出學生的話，省略行為規劃與角色指令",
+            "repeated_answer": "你已經說過這句話。請回應老師現在的問題，補一個新的想法或理由",
+            "wrong_question_target": f"請用「{partner}，」開頭，向對方問一個具體問題，結尾加問號",
+            "repeated_question": "你重複了對方的問題。請說出自己的猜想或卡住的地方",
+            "invalid_response": "上次沒有有效發言，請在 response 欄位填入一句具體的學生回答",
+            "missed_weight_comparison": "老師在問哪個物件較重或較輕，請直接回答或說明不確定的地方",
+            "missed_lesson_topic": "教師在問單元名稱，直接說出課堂主題，不要反問",
             "role_consistency": "回答不符合目前角色、迷思或分心狀態",
             "behavior_consistency": "回答沒有呈現本輪預期行為",
             "response_length": "回答超過 45 個中文字",
@@ -344,15 +502,11 @@ class OllamaProvider(LLMProvider):
             "answers_comparison_instead_of_definition": "教師問定義，但回答改成比較物體",
         }
         retry_messages = list(messages)
-        retry_messages.append(
-            {
+        if raw_response is not None and not {"premature_formula", "reads_internal_instructions"}.intersection(first_failures):
+            retry_messages.append({
                 "role": "assistant",
-                "content": json.dumps(
-                    {"response": raw_response, "emotion": raw_emotion},
-                    ensure_ascii=False,
-                ),
-            }
-        )
+                "content": json.dumps({"response": raw_response, "emotion": raw_emotion}, ensure_ascii=False),
+            })
         retry_messages.append(
             {
                 "role": "user",
@@ -366,6 +520,8 @@ class OllamaProvider(LLMProvider):
         try:
             retry_response, retry_emotion = self._chat(retry_messages)
         except RuntimeError as exc:
+            if raw_response is None:
+                raise
             attempts.append(
                 {
                     "attempt": 2,
@@ -378,7 +534,7 @@ class OllamaProvider(LLMProvider):
             return AgentReply(
                 response=guarded_text,
                 emotion=guarded_emotion,
-                provider="ollama-guarded",
+                provider=f"{self.name}-guarded",
                 model=self.model,
                 behavior_type=behavior_type,
                 guarded=True,
@@ -397,13 +553,17 @@ class OllamaProvider(LLMProvider):
             plan.teacher_move,
             retry_response,
             retry_emotion,
+            topic,
+            interaction,
+            partner,
+            plan.intent,
         )
         attempts.append(self._attempt(2, retry_response, retry_emotion, retry_failures))
         if not retry_failures:
             return AgentReply(
                 response=retry_response,
                 emotion=retry_emotion,
-                provider="ollama-retried",
+                provider=f"{self.name}-retried",
                 model=self.model,
                 behavior_type=behavior_type,
                 raw_response=raw_response,
@@ -415,7 +575,7 @@ class OllamaProvider(LLMProvider):
         return AgentReply(
             response=retry_guarded_text,
             emotion=retry_guarded_emotion,
-            provider="ollama-guarded",
+            provider=f"{self.name}-guarded",
             model=self.model,
             behavior_type=behavior_type,
             guarded=True,
@@ -427,10 +587,108 @@ class OllamaProvider(LLMProvider):
         )
 
 
+class GeminiProvider(OllamaProvider):
+    """Use the same student generation and guards with the Gemini API transport."""
+
+    name = "gemini"
+    default_model = "gemini-3.5-flash-lite"
+    temperature = 0.65
+    max_output_tokens = 256
+    request_interval_seconds = 20
+    rate_file = Path(__file__).resolve().parents[1] / "data" / "gemini-rate.lock"
+
+    def __init__(self, model: str | None = None, *, api_key: str | None = None):
+        self.model = model or self.default_model
+        self.timeout = 45.0
+        self._api_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
+        if not self._api_key:
+            env_path = Path(__file__).resolve().parents[1] / ".env"
+            if env_path.is_file():
+                for line in env_path.read_text(encoding="utf-8-sig").splitlines():
+                    name, _, value = line.partition("=")
+                    if name.strip() == "GEMINI_API_KEY":
+                        self._api_key = value.strip().strip("\"'")
+        if not self._api_key:
+            raise ValueError("Set GEMINI_API_KEY in the environment or in the project .env file.")
+
+    def _reserve_request(self, cooldown: float = 0) -> None:
+        """Reserve a slot shared by the local web worker and CLI, without storing credentials."""
+        self.rate_file.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            with self.rate_file.open("a+b") as handle:
+                handle.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                handle.seek(0)
+                next_request = float(handle.read() or 0)
+                now = time.time()
+                if cooldown or now >= next_request:
+                    deadline = max(next_request, now + (cooldown or self.request_interval_seconds))
+                    handle.seek(0)
+                    handle.truncate()
+                    handle.write(str(deadline).encode("ascii"))
+                    return
+            time.sleep(next_request - now)
+
+    def _chat(self, messages: list[dict[str, str]]) -> tuple[str, str]:
+        payload = {
+            "systemInstruction": {"parts": [{"text": messages[0]["content"]}]},
+            "contents": [
+                {
+                    "role": "model" if message["role"] == "assistant" else "user",
+                    "parts": [{"text": message["content"]}],
+                }
+                for message in messages[1:]
+            ],
+            "generationConfig": {
+                "temperature": self.temperature,
+                "maxOutputTokens": self.max_output_tokens,
+                "responseMimeType": "application/json",
+            },
+        }
+        model = quote(self.model, safe="")
+        request = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        request.add_unredirected_header("x-goog-api-key", self._api_key)
+        self._reserve_request()
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            parts = body["candidates"][0]["content"]["parts"]
+            content = json.loads("".join(part.get("text", "") for part in parts if not part.get("thought")))
+            return normalize_student_response(content["response"]), str(content.get("emotion", "neutral"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 503):
+                delay = 65 if exc.code == 429 else self.request_interval_seconds
+                retry_after = (exc.headers or {}).get("Retry-After", "")
+                if retry_after.isdigit():
+                    delay = max(delay, int(retry_after))
+                if exc.code == 429:
+                    try:
+                        details = json.loads(exc.read()).get("error", {}).get("details", [])
+                        for detail in details:
+                            if detail.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
+                                delay = max(delay, float(detail["retryDelay"].rstrip("s")))
+                    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                        pass
+                self._reserve_request(cooldown=delay)
+            raise RuntimeError(f"Gemini request failed (HTTP {exc.code})") from None
+        except OSError:
+            raise RuntimeError("Gemini request failed (connection error)") from None
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            raise RuntimeError("Gemini returned an invalid or empty student response") from None
+
+
 class MockProvider(LLMProvider):
     name = "mock"
 
-    def reply(self, profile, state, teacher_message, topic, objective) -> AgentReply:
+    def reply(self, profile, state, teacher_message, topic, objective, *, interaction="standard", partner=None) -> AgentReply:
         plan = build_behavior_plan(profile, state, teacher_message)
         behavior_type = plan.behavior_type
         evidence = classify_teacher_evidence(teacher_message)
@@ -440,6 +698,43 @@ class MockProvider(LLMProvider):
         elif behavior_type == "hesitant":
             response = "我不知道……我還沒想清楚。"
             emotion = "embarrassed"
+        elif plan.teacher_move == "lesson_topic" and interaction in ("auto", "standard"):
+            response = enforce_response_length(f"今天要上{lesson_topic_name(topic)}。")[0]
+            emotion = "neutral"
+        elif interaction in ("ask_teacher", "ask_peer"):
+            if profile.id == "misconception":
+                question = "比較重的東西不是就比較密嗎？"
+            elif "切" in teacher_message:
+                question = "切成兩半變輕了，密度也會變小嗎？"
+            else:
+                question = "如果兩個東西一樣重，還要看大小嗎？"
+            response = f"{partner}，{question}"
+            emotion = "curious"
+        elif interaction in ("peer_rebuttal", "rebuttal"):
+            response = "可是大塊木頭也很重啊，這樣就比較密嗎？"
+            if state.misconception_strength >= 2:
+                response = "可是我拿起來覺得重的就是比較密啊。"
+            emotion = "confused"
+        elif interaction == "peer_question":
+            response = f"{partner}，你也是不知道要先看哪個嗎？"
+            emotion = "curious"
+        elif interaction == "peer_reply":
+            response = "我覺得還要看它有多大耶。"
+            if profile.id == "misconception" and state.misconception_strength >= 2:
+                response = "我還是覺得重的那個比較密。"
+            elif profile.id == "reserved":
+                response = "我不太確定……是不是還要看體積？"
+            emotion = "confused"
+        elif interaction == "student_followup":
+            response = "我剛才是看它拿起來重不重。"
+            emotion = "neutral"
+        elif interaction == "teacher_followup":
+            response = "喔，我剛才只想到重量，還有體積要看。"
+            if profile.id == "misconception" and state.misconception_strength >= 2:
+                response = "可是我還是覺得比較重的比較密耶。"
+            emotion = "neutral"
+        elif plan.teacher_move == "weight_comparison":
+            response, emotion = contextual_fallback_response(profile.id, plan.teacher_move)
         elif plan.teacher_move == "definition":
             response, emotion = contextual_fallback_response(profile.id, plan.teacher_move)
         elif (
@@ -447,7 +742,9 @@ class MockProvider(LLMProvider):
             and evidence["understanding_check"]
             and "heavier_means_denser" in evidence["targeted_beliefs"]
         ):
-            response = "所以密度不能只看重量，還要同時看質量和體積的比值。"
+            response = "所以密度不能只看重量，還要同時看質量和體積。"
+            if can_state_formula(state, teacher_message):
+                response = "所以密度不能只看重量，還要同時看質量和體積的比值。"
             emotion = "uncertain"
         elif (
             profile.id == "reserved"
@@ -460,7 +757,9 @@ class MockProvider(LLMProvider):
             response = "所以密度要同時看質量和體積嗎？如果體積一樣，才可以直接比較質量？"
             emotion = "curious"
         elif profile.id == "typical":
-            response = "我懂公式，但還不太確定質量變大時，密度是不是一定也會變大。"
+            response = "我不太確定，只有看它多重就可以了嗎？"
+            if can_state_formula(state, teacher_message):
+                response = "我懂公式，但還不太確定質量變大時，密度是不是一定也會變大。"
             emotion = "confused"
         elif profile.id == "misconception":
             if state.misconception_strength >= 2:
@@ -481,8 +780,7 @@ class MockProvider(LLMProvider):
             response = "如果把一顆星球壓成彈珠那麼小，它的密度會不會超大？"
             emotion = "curious"
         elif behavior_type == "redirected":
-            response = "如果質量一樣，是不是體積比較小的密度比較大？"
-            emotion = "confused"
+            response, emotion = redirected_response(teacher_message)
         else:
             response = "老師，是不是像同樣大小的木頭和鐵，拿起來感覺不一樣？"
             emotion = "neutral"
@@ -512,13 +810,13 @@ class ResilientProvider(LLMProvider):
         self.primary = primary or OllamaProvider()
         self.fallback = fallback or MockProvider()
 
-    def reply(self, profile, state, teacher_message, topic, objective) -> AgentReply:
+    def reply(self, profile, state, teacher_message, topic, objective, **kwargs) -> AgentReply:
         if self.primary.available():
             try:
-                return self.primary.reply(profile, state, teacher_message, topic, objective)
+                return self.primary.reply(profile, state, teacher_message, topic, objective, **kwargs)
             except RuntimeError:
                 pass
-        reply = self.fallback.reply(profile, state, teacher_message, topic, objective)
+        reply = self.fallback.reply(profile, state, teacher_message, topic, objective, **kwargs)
         reply.model = self.primary.model
         reply.fallback_used = True
         return reply

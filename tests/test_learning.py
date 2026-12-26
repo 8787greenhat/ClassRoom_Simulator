@@ -4,6 +4,7 @@ from classroom_simulator.learning import (
     apply_teacher_evidence,
     confirm_learning_from_response,
     initial_concept_state,
+    mentions_density_formula,
     stage_teacher_evidence,
 )
 from classroom_simulator.models import StudentState
@@ -11,6 +12,12 @@ from classroom_simulator.roles import PROFILES_BY_ID
 
 
 class DensityLearningStateTests(unittest.TestCase):
+    def test_only_explicit_formula_exposure_unlocks_calculation(self):
+        for text in ("密度是什麼？", "質量和體積要一起看", "密度公式說完了", "密度的單位是 g/cm³", "比較質量和體積"):
+            self.assertFalse(mentions_density_formula(text), text)
+        for text in ("質量 ÷ 體積", "m/V", "每立方公分幾克", "質量跟體積的比值", "密度是質量除以體積"):
+            self.assertTrue(mentions_density_formula(text), text)
+
     def test_roles_start_with_distinct_concept_and_belief_states(self):
         active_mastery, active_beliefs = initial_concept_state(PROFILES_BY_ID["active"])
         misconception_mastery, misconception_beliefs = initial_concept_state(

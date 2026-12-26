@@ -71,6 +71,15 @@ class EvaluationApiTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("evaluation did not complete")
 
+    def test_gemini_evaluation_uses_the_free_experiment_model_only(self):
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-only"}):
+            job = main.create_evaluation(main.EvaluationCreateRequest(provider="gemini"))
+            self.assertEqual(job["request"]["model"], "gemini-3.5-flash-lite")
+            self._wait_for_completion(job["run_id"])
+            with self.assertRaises(HTTPException) as failure:
+                main.create_evaluation(main.EvaluationCreateRequest(provider="gemini", model="gemini-3.1-pro"))
+            self.assertEqual(failure.exception.status_code, 422)
+
     def test_mock_run_history_detail_and_existing_apis_remain_usable(self):
         page = main.evaluation_page()
         self.assertEqual(Path(page.path).name, "evaluation.html")

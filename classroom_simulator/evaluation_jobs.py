@@ -128,6 +128,12 @@ class EvaluationJobManager:
     def get_job(self, run_id: str) -> dict:
         if not RUN_ID_PATTERN.fullmatch(run_id):
             raise EvaluationRunNotFoundError(run_id)
+        # Windows can deny reads during atomic replacement. Read both files under
+        # the same lock used by progress, completion and review writes.
+        with self._lock:
+            return self._read_snapshot(run_id)
+
+    def _read_snapshot(self, run_id: str) -> dict:
         try:
             job = self._read_job(run_id)
         except FileNotFoundError as exc:

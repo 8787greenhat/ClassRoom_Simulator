@@ -6,9 +6,27 @@ from classroom_simulator.classroom_scenario import FULL_CLASSROOM_TURNS, run_ful
 from classroom_simulator.db import Database
 from classroom_simulator.llm import MockProvider
 from classroom_simulator.service import ClassroomService
+from tools.evaluate_continuous_lesson import LESSON, evaluate
 
 
 class FullClassroomScenarioTests(unittest.TestCase):
+    def test_continuous_lesson_keeps_followups_and_limits_peer_turns(self):
+        report = evaluate(MockProvider())
+        turns = report["turns"]
+        self.assertEqual(len(turns), len(LESSON))
+        self.assertEqual(report["final_snapshot"]["session"]["status"], "finished")
+        for before, after in ((2, 3), (4, 5), (7, 8), (9, 10)):
+            self.assertEqual(turns[before - 1]["students"][-1]["role"], turns[after - 1]["students"][0]["role"])
+        peer = turns[10]["students"]
+        self.assertEqual([s["interaction"] for s in peer], ["ask_peer", "peer_reply"])
+        self.assertNotEqual(peer[0]["role"], peer[1]["role"])
+        self.assertEqual(sum(len(t["students"]) for t in turns), len(LESSON) + 1)
+        for event in report["final_snapshot"]["events"]:
+            self.assertEqual(len(event["metadata"]["dialogue"]["candidates"]), 5)
+        self.assertEqual(report["final_snapshot"]["events"][-1]["metadata"]["dialogue"]["selected_id"], None)
+        self.assertTrue(all(s["human_review"]["delivered"]["status"] == "pending"
+                            for t in turns for s in t["students"]))
+
     def test_mock_full_classroom_meets_all_hard_checks(self):
         with tempfile.TemporaryDirectory() as directory:
             provider = MockProvider()
