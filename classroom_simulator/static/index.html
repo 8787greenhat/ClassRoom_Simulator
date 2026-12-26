@@ -6,6 +6,7 @@
   <title>試教課堂 · ClassRoom Simulator</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/hints.js" defer></script>
+  <script src="/static/voice.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body class="workspace">
@@ -44,7 +45,7 @@
         </div>
         <span id="turn-count" class="count">0 輪</span>
         <button id="finish-button" type="button" class="secondary" disabled hidden>結束課堂</button>
-        <button id="restart-button" type="button" class="secondary" hidden>建立新課堂</button>
+        <button id="restart-button" type="button" class="primary" hidden>再練一次</button>
       </header>
       <div id="messages" class="messages" tabindex="0" aria-label="課堂對話">
         <section id="welcome" class="welcome">
@@ -55,16 +56,28 @@
         </section>
       </div>
       <form id="message-form" class="composer">
-        <p id="turn-status" role="status" aria-atomic="true"></p>
+        <div class="turn-line">
+          <p id="turn-status" role="status" aria-atomic="true"></p>
+          <button type="button" id="hint-button" aria-controls="hints" aria-expanded="false" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17h6m-5 4h4M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9"/></svg>
+            下一句可以怎麼問？
+          </button>
+        </div>
+        <div id="voice-status" hidden>
+          <span id="voice-note" role="status"></span>
+          <button type="button" id="voice-install" hidden>安裝語音套件</button>
+          <button type="button" id="voice-cancel" hidden>取消</button>
+          <p id="voice-preview"></p>
+        </div>
         <div class="draft">
           <textarea id="teacher-message" maxlength="2000" rows="2" aria-label="教師發言" aria-describedby="turn-status" placeholder="輸入你的教學內容，或點名一位學生…" disabled></textarea>
           <div class="tools">
-            <button type="button" id="hint-button" aria-controls="hints" aria-expanded="false" disabled>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17h6m-5 4h4M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9"/></svg>
-              下一句可以怎麼問？
+            <button type="button" id="voice-button" aria-pressed="false" title="本機繁體中文語音辨識" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6"/></svg>
+              <span>語音輸入</span>
             </button>
             <label class="mode"><span>本輪互動</span>
-              <select id="interaction-mode" disabled>
+              <select id="interaction-mode" aria-label="本輪互動" disabled>
                 <option value="auto">自動互動</option>
                 <option value="ask_teacher">讓學生問老師</option>
                 <option value="ask_peer">讓學生問同學</option>
@@ -74,15 +87,16 @@
             <button id="send-button" class="primary" disabled>送出</button>
           </div>
         </div>
-        <section id="hints" hidden aria-label="發言提示">
-          <div class="hint-title"><strong>選一句放入輸入框，可再修改</strong>
-            <button type="button" aria-label="關閉提示" id="close-hints">×</button>
-          </div>
-          <div id="options"></div>
-        </section>
         <div class="foot"><span id="selected-hint"></span><span>Enter 送出　Shift + Enter 換行</span></div>
       </form>
     </section>
+    <aside id="hints" class="panel" hidden aria-label="發言提示">
+      <div class="hint-title"><strong>下一句可以怎麼問？</strong>
+        <button type="button" aria-label="關閉提示" id="close-hints">×</button>
+      </div>
+      <p>選一句放進草稿，可再修改。</p>
+      <div id="options"></div>
+    </aside>
   </main>
 </body>
 </html>

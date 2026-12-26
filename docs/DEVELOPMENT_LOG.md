@@ -1,5 +1,11 @@
 # 開發紀錄
 
+## 2026-12-26 — 試教介面與語音草稿
+
+- 參考 [TeachLivE](https://sciences.ucf.edu/news/virtual-teaching-may-help-gtas-prepare-for-the-classroom/) 的重練流程、[Mursion](https://www.mursion.com/solutions/education/) 的即時互動及[語音草稿](https://help.openai.com/en/articles/12168547-voice-dictation-faq)。學生名單可點名，桌面提示改用側欄，手機可收合。課後顯示發言分布及再練一次。頁首顯示目前選擇的模型。
+- 繁體中文語音採[瀏覽器本機辨識](https://developer.mozilla.org/en-US/docs/Web/API/Web_Speech_API/Using_the_Web_Speech_API)，需使用者點擊。停止後將文字插入原草稿，取消或離開頁面時中止辨識。舊版瀏覽器可用鍵盤輸入。
+- 驗證 Python 181/181、Node 8/8。以 run.ps1 隔離測試 health、桌面及手機點名、提示、送出、結束、重練及語音套件安裝。語音事件以模擬辨識器測試，真人麥克風辨識品質待確認。
+
 ## 2026-12-26 — 評測工作讀寫同步
 
 - 推送前測試在 Windows 遇到 `job.json` 讀取權限錯誤。評測狀態與報告讀取改用既有寫入鎖，避免與進度更新、完成或覆核寫入重疊。驗證包含評測工作、API 與完整測試。

@@ -1,4 +1,4 @@
-const state = { sessionId: null, snapshot: null, busy: false, modelsAvailable: false, hint: null };
+const state = { sessionId: null, snapshot: null, busy: false, modelsAvailable: false, hint: null, dictating: false };
 
 const behaviorLabels = {
   on_task: "投入課程",
@@ -33,7 +33,52 @@ const elements = {
   hintButton: document.querySelector("#hint-button"),
   selectedHint: document.querySelector("#selected-hint"),
   options: document.querySelector("#options"),
+  voice: document.querySelector("#voice-button"),
+  voiceStatus: document.querySelector("#voice-status"),
+  voiceCancel: document.querySelector("#voice-cancel"),
+  voiceInstall: document.querySelector("#voice-install"),
+  voicePreview: document.querySelector("#voice-preview"),
+  voiceNote: document.querySelector("#voice-note"),
 };
+
+let insertionPoint = 0;
+const voice = createDictation(window.SpeechRecognition || window.webkitSpeechRecognition, update => {
+  state.dictating = update.active;
+  elements.voiceStatus.hidden = false;
+  elements.voiceNote.textContent = update.message;
+  elements.voicePreview.textContent = update.preview || "";
+  elements.voiceCancel.hidden = !update.active;
+  elements.voiceInstall.hidden = !update.installable;
+  elements.voice.setAttribute("aria-pressed", String(update.listening || false));
+  elements.voice.querySelector("span").textContent = update.listening ? "停止" : "語音輸入";
+  if (update.text) {
+    const room = elements.input.maxLength - elements.input.value.length;
+    const text = update.text.slice(0, room);
+    elements.input.value = insertSpeech(elements.input.value, insertionPoint, text);
+    elements.input.setSelectionRange(insertionPoint + text.length, insertionPoint + text.length);
+    if (text.length < update.text.length) elements.voiceNote.textContent = "草稿已達 2000 字上限，請先縮短內容。";
+  }
+  setBusy(false);
+  if (update.text) elements.input.focus();
+});
+
+elements.voice.addEventListener("click", () => {
+  if (state.dictating) {
+    voice.stop();
+    return;
+  }
+  toggleHints(false);
+  insertionPoint = elements.input.selectionEnd;
+  voice.start();
+});
+elements.voiceInstall.addEventListener("click", () => voice.install());
+elements.voiceCancel.addEventListener("click", () => voice.cancel());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && state.dictating) voice.cancel();
+});
+window.addEventListener("pagehide", () => {
+  if (state.dictating) voice.cancel();
+});
 
 async function request(url, options = {}) {
   const response = await fetch(url, {
@@ -57,6 +102,9 @@ function escapeHtml(value) {
 function setBusy(busy) {
   state.busy = busy;
   const active = state.snapshot?.session?.status === "active";
+  busy = busy || state.dictating;
+  elements.voice.disabled = !active || state.busy || (state.dictating && elements.voice.getAttribute("aria-pressed") !== "true");
+  elements.students.querySelectorAll("button").forEach(button => { button.disabled = busy || !active; });
   elements.send.disabled = busy || !active || !elements.input.value.trim();
   elements.hintButton.disabled = busy || !active;
   elements.topic.disabled = elements.objective.disabled = busy || active;
@@ -69,10 +117,11 @@ function setBusy(busy) {
   const waiting = state.snapshot?.events.at(-1)?.metadata?.interaction === "ask_teacher";
   elements.interaction.disabled = busy || !active || waiting;
   elements.finish.disabled = busy || !active;
-  elements.send.textContent = busy ? "回應中…" : waiting ? "回覆學生" : "送出";
+  elements.send.textContent = state.busy ? "回應中…" : waiting ? "回覆學生" : "送出";
 }
 
 function toggleHints(open) {
+  if (open) elements.voiceStatus.hidden = true;
   elements.hints.hidden = !open;
   elements.hintButton.setAttribute("aria-expanded", String(open));
   if (!open) return;
@@ -99,6 +148,7 @@ function toggleHints(open) {
 }
 
 function clearDraft() {
+  elements.voiceStatus.hidden = true;
   state.hint = null;
   elements.selectedHint.textContent = "";
   elements.input.value = "";
@@ -110,18 +160,40 @@ document.querySelector("#close-hints").addEventListener("click", () => {
   toggleHints(false);
   elements.hintButton.focus();
 });
-elements.form.addEventListener("keydown", event => {
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && state.dictating) {
+    voice.cancel();
+    elements.input.focus();
+  }
   if (event.key === "Escape" && !elements.hints.hidden) {
     toggleHints(false);
     elements.hintButton.focus();
   }
 });
 elements.input.addEventListener("input", () => {
+  elements.voiceStatus.hidden = true;
   if (!elements.input.value.trim()) {
     state.hint = null;
     elements.selectedHint.textContent = "";
   }
-  elements.send.disabled = !elements.input.value.trim();
+  elements.send.disabled = !elements.input.value.trim() || state.dictating;
+});
+
+elements.students.addEventListener("click", event => {
+  const button = event.target.closest("[data-call]");
+  if (!button || button.disabled) return;
+  const name = button.dataset.call;
+  const draft = elements.input.value.replace(/^小[安明哲晴宇][，,]\s*/, "");
+  if (draft.length + name.length + 1 > elements.input.maxLength) {
+    showError(new Error("草稿太長，請先縮短內容再點名。"));
+    return;
+  }
+  elements.input.value = name + "，" + draft;
+  elements.input.dispatchEvent(new Event("input"));
+  toggleHints(false);
+  if (matchMedia("(max-width: 760px)").matches) elements.roster.open = false;
+  elements.input.focus();
+  elements.input.setSelectionRange(elements.input.value.length, elements.input.value.length);
 });
 
 function showError(error) {
@@ -155,8 +227,9 @@ function render(snapshot) {
     const engagement = student.state.engagement_state || {};
     const percent = (value) => Math.round(Number(value || 0) * 100);
     return `
-      <details data-id="${escapeHtml(student.id)}" ${expanded.has(student.id) ? "open" : ""} class="student-card ${student.id === latestStudent ? "speaking" : ""}" style="--student-color:${student.color}">
-        <summary><span class="avatar">${escapeHtml(student.name.slice(-1))}</span>
+      <div class="student-card ${student.id === latestStudent ? "speaking" : ""}" style="--student-color:${student.color}">
+      <details data-id="${escapeHtml(student.id)}" ${expanded.has(student.id) ? "open" : ""}>
+        <summary><span class="avatar" aria-hidden="true">${escapeHtml(student.name.slice(-1))}</span>
           <strong>${escapeHtml(student.name)}</strong>
           <span class="participation">${student.state.participation_count} 次發言</span>
         </summary>
@@ -169,7 +242,9 @@ function render(snapshot) {
           <span class="chip">信心 ${percent(engagement.confidence)}%</span>
           <span class="chip">記憶 ${Math.floor(student.state.memory.length / 2)} 輪</span>
         </div>
-      </details>`;
+      </details>
+      <button type="button" class="call" aria-label="點名${escapeHtml(student.name)}" data-call="${escapeHtml(student.name)}">點名</button>
+      </div>`;
   }).join("");
 
   if (!snapshot.events.length) {
@@ -208,23 +283,36 @@ function render(snapshot) {
         </article>`;
     }).join("");
   }
+  if (session.status === "finished") {
+    const count = snapshot.events.filter(e => e.speaker_type === "student").length;
+    const participants = snapshot.students.filter(s => s.state.participation_count > 0).length;
+    elements.messages.insertAdjacentHTML("beforeend", `<section class="recap"><h2>試教結束</h2>
+      <p>${last?.turn_number || 0} 輪教學 · ${participants} 位學生參與 · ${count} 則學生發言</p>
+      <p>${snapshot.students.map(s => escapeHtml(s.name) + " " + s.state.participation_count + " 次").join("　")}</p></section>`);
+  }
   setBusy(false);
   elements.messages.scrollTop = elements.messages.scrollHeight;
 }
 
 async function checkHealth() {
+  const mock = elements.model.selectedOptions[0]?.dataset.provider === "mock";
   elements.status.classList.remove("online", "fallback");
+  if (mock) {
+    elements.status.textContent = "mock · 固定模擬回應";
+    return;
+  }
   try {
     const health = await request("/api/health");
+    if (elements.model.selectedOptions[0]?.dataset.provider === "mock") return;
     if (health.ollama_available) {
-      elements.status.textContent = `Ollama · ${health.model}`;
+      elements.status.textContent = `Ollama · ${elements.model.value || health.model}`;
       elements.status.classList.add("online");
     } else {
       elements.status.textContent = "Ollama 未連線";
       elements.status.classList.add("fallback");
     }
   } catch {
-    elements.status.textContent = "服務未連線";
+    if (elements.model.selectedOptions[0]?.dataset.provider !== "mock") elements.status.textContent = "服務未連線";
   }
 }
 
@@ -258,7 +346,9 @@ async function loadModels() {
   elements.model.append(mock);
   state.modelsAvailable = true;
   elements.model.disabled = state.busy;
+  checkHealth();
 }
+elements.model.addEventListener("change", checkHealth);
 
 async function startClass() {
   if (state.busy) return;
@@ -287,7 +377,7 @@ elements.restart.addEventListener("click", startClass);
 elements.form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const message = elements.input.value.trim();
-  if (!message || !state.sessionId || state.busy) return;
+  if (!message || !state.sessionId || state.busy || state.dictating) return;
   toggleHints(false);
   elements.turnStatus.classList.remove("error");
   elements.turnStatus.textContent = "等待學生回應…";
@@ -330,5 +420,5 @@ elements.finish.addEventListener("click", async () => {
   }
 });
 
-Promise.all([checkHealth(), loadModels()]);
+loadModels();
 
