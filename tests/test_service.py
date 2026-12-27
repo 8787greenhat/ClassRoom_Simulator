@@ -311,6 +311,37 @@ class ClassroomServiceTests(unittest.TestCase):
         self.assertEqual(student_event["speaker_id"], "misconception")
         self.assertIn("為什麼", student_event["content"])
 
+    def test_direct_address_precedes_a_mentioned_classmate(self):
+        for mode in ("auto", "standard"):
+            for text, expected in (
+                ("小明，你同意小安的想法嗎？可以說說你的理由嗎？", "typical"),
+                ("小哲，你跟小安的想法有什麼不同？", "misconception"),
+                ("小安剛才說很硬，小明你覺得呢？", "typical"),
+                ("【黑板】小安的猜想\n小晴，你覺得呢？", "reserved"),
+            ):
+                with self.subTest(mode=mode, text=text):
+                    sid = self.service.create_session()["session"]["id"]
+                    result = self.service.send_teacher_message(
+                        sid, text, InteractionProvider("我不太確定。"), interaction=mode,
+                    )
+                    self.assertEqual(result["events"][1]["speaker_id"], expected)
+
+    def test_named_student_receives_only_latest_delivered_opinion(self):
+        sid = self.service.create_session()["session"]["id"]
+        self.service.send_teacher_message(sid, "小安，你怎麼想？", InteractionProvider("我猜是木頭。"))
+        self.service.send_teacher_message(sid, "小安，再說說看。", InteractionProvider("螺絲比較硬。"))
+        with patch.object(OllamaProvider, "_chat", return_value=("硬跟重有關嗎？", "confused")) as chat:
+            result = self.service.send_teacher_message(
+                sid, "小明，你同意小安的想法嗎？可以說說你的理由嗎？", OllamaProvider(), interaction="auto",
+            )
+        prompt = str(chat.call_args_list[0].args[0])
+        self.assertIn("小安剛才說：螺絲比較硬。", prompt)
+        self.assertNotIn("我猜是木頭。", prompt)
+        self.assertEqual(result["events"][-1]["speaker_id"], "typical")
+        state = next(s["state"] for s in result["students"] if s["id"] == "typical")
+        self.assertEqual(len(state["memory"]), 2)
+        self.assertNotIn("螺絲比較硬", str(state["memory"]))
+
     def test_memory_is_isolated_by_student(self):
         snapshot = self.service.create_session()
         session_id = snapshot["session"]["id"]

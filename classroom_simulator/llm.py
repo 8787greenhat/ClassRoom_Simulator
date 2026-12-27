@@ -68,7 +68,7 @@ def _knowledge_instruction(state: StudentState, message: str) -> str:
     return "先備知識有限，尚未學過密度的算法。"
 
 DENSITY_PROMPT_VERSION = "density-v4.14.3"
-INTERACTION_PROMPT_VERSION = "density-interaction-v3.4"
+INTERACTION_PROMPT_VERSION = "density-interaction-v3.5"
 
 INVALID_STUDENT_RESPONSES = frozenset(
     {"學生發言", "學生回答", "請填入學生發言", "response", "學生的回答"}
@@ -492,7 +492,11 @@ class OllamaProvider(LLMProvider):
         if interaction in ("auto", "standard") and "克" in teacher_message and "發現什麼" in teacher_message:
             instruction = "先指出前後哪個數字變了，或說出一個你看不懂的地方。"
         if state.recent_public_question:
-            system_prompt += f"\n這輪大家正在討論的題目：{state.recent_public_question}"
+            if interaction in ("auto", "standard"):
+                system_prompt += f"\n{state.recent_public_question}"
+                instruction = "回應同學剛才的說法，挑一點說你同不同意或哪裡不確定，講出自己的理由。"
+            else:
+                system_prompt += f"\n這輪大家正在討論的題目：{state.recent_public_question}"
         if "看到什麼" in teacher_message and "克" in teacher_message:
             instruction = "先講一個你從秤上數字看出的差別，或說明你看不懂哪個數字。"
         if observing:

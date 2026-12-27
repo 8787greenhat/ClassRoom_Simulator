@@ -65,9 +65,13 @@ class ClassroomService:
         states: dict[str, StudentState],
         turn: int,
     ) -> StudentProfile:
-        for profile in STUDENT_PROFILES:
-            if profile.name in message:
-                return profile
+        # Prefer a direct address, then fall back to the first name in the utterance.
+        names = "|".join(re.escape(p.name) for p in STUDENT_PROFILES)
+        speech = re.sub(r"^【黑板】[^\n]*\n", "", message)
+        address = re.search(rf"(?:^|[，,。！？!?：:\s])\s*({names})(?=[，,：:\s]|你)", speech)
+        first = address or re.search(f"({names})", speech)
+        if first:
+            return next(p for p in STUDENT_PROFILES if p.name == first.group(1))
 
         normalized = message.lower()
         if any(keyword in normalized for keyword in ("錯", "迷思", "越重", "為什麼不能")):
@@ -177,6 +181,15 @@ class ClassroomService:
             state.recent_public_question = next(
                 (e["content"] for e in reversed(history) if e["speaker_type"] == "teacher"), ""
             )
+        elif mode in ("auto", "standard") and re.search(r"同意|贊成|反對|想法|說法|說的|看法", message):
+            # Give the respondent the cited classmate's delivered words, never their private memory.
+            for event in reversed(history):
+                if event["speaker_type"] != "student" or event["speaker_id"] == profile.id:
+                    continue
+                other = PROFILES_BY_ID[event["speaker_id"]]
+                if other.name in message and event["metadata"].get("behavior_type") != "silent":
+                    state.recent_public_question = f"{other.name}剛才說：{event['content']}"
+                    break
         staged_learning = stage_teacher_evidence(state, profile, message)
         teacher_meta["learning_update"] = staged_learning
         events = [dict(speaker_type="teacher", speaker_id=None, content=message,
