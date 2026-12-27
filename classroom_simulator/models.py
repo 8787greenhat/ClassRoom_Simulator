@@ -32,9 +32,12 @@ class StudentState:
     # Rebuilt from delivered classroom events for each turn, never saved as personal memory.
     public_formula: str = ""
     recent_public_question: str = ""
+    public_history: tuple[str, ...] = field(default_factory=tuple, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("public_history")
+        return data
 
 
 @dataclass(frozen=True)

@@ -149,6 +149,21 @@ class StudentResponseValidationTests(unittest.TestCase):
         self.assertIn("密度", reply.response)
         self.assertNotIn("怎麼比", reply.response)
 
+    def test_public_history_is_not_a_script_to_repeat(self):
+        for first, failure in (
+            ("西瓜密度小，所以輕，硬度也小，容易切開。", "copies_public_speech"),
+            ("小明同意小安的想法。", "speaker_label"),
+        ):
+            state = StudentState("typical", public_history=("第4輪 小安：西瓜密度小，所以輕，硬度也小，容易切開。",))
+            with self.subTest(first=first), patch.object(OllamaProvider, "_chat", side_effect=[
+                (first, "neutral"), ("可是我不知道硬不硬跟重量有什麼關係。", "confused"),
+            ]):
+                reply = OllamaProvider().reply(
+                    PROFILES_BY_ID["typical"], state, "小明，你同意小安嗎？", "密度", "理解密度", interaction="auto",
+                )
+                self.assertIn(failure, reply.generation_attempts[0]["validation_failures"])
+                self.assertEqual(reply.response, "可是我不知道硬不硬跟重量有什麼關係。")
+
     def test_peer_prompt_distinguishes_classmate_from_teacher_in_history_and_current_turn(self):
         state = StudentState(role_id="typical", memory=[
             {"role": "user", "speaker_type": "student", "speaker_name": "小安", "content": "剛才那題呢？"},

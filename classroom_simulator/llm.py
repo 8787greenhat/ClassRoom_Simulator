@@ -67,8 +67,8 @@ def _knowledge_instruction(state: StudentState, message: str) -> str:
         return f"課堂上曾有人說過「{state.public_formula}」。這是聽到的說法，依你的程度判斷是否相信或追問。"
     return "先備知識有限，尚未學過密度的算法。"
 
-DENSITY_PROMPT_VERSION = "density-v4.14.3"
-INTERACTION_PROMPT_VERSION = "density-interaction-v3.5"
+DENSITY_PROMPT_VERSION = "density-v4.15.1"
+INTERACTION_PROMPT_VERSION = "density-interaction-v3.6.1"
 
 INVALID_STUDENT_RESPONSES = frozenset(
     {"學生發言", "學生回答", "請填入學生發言", "response", "學生的回答"}
@@ -317,8 +317,13 @@ class OllamaProvider(LLMProvider):
         text, length_guarded = enforce_response_length(text)
         if length_guarded:
             reasons.append("response_length")
+        alignment_question = teacher_message
+        if interaction == "student_followup" and len(state.memory) >= 2:
+            previous = state.memory[-2]
+            if previous["role"] == "user" and previous.get("speaker_type") != "student":
+                alignment_question = previous["content"] + "\n" + teacher_message
         alignment_failures = teacher_alignment_failures(
-            teacher_message,
+            alignment_question,
             teacher_move,
             text,
         )
@@ -351,6 +356,24 @@ class OllamaProvider(LLMProvider):
                 reasons.append("repeated_answer")
                 text = "我還沒想好怎麼說。"
                 guarded_emotion = "confused"
+        if state.public_history and behavior_type == "on_task":
+            if re.match(rf"^{profile.name}(?:[：:，,]|同意|覺得|認為|說|回答|不太同意)", response):
+                reasons.append("speaker_label")
+                text = re.sub(rf"^{profile.name}[：:，,]?", "", text).strip()
+                if not text or response.startswith(profile.name + "，"):
+                    text, guarded_emotion = "我還沒想好。", "confused"
+                elif not response.startswith((profile.name + "：", profile.name + ":")):
+                    text = "我" + text
+            # A long verbatim clause from a different speaker is not a new contribution.
+            for line in state.public_history:
+                speaker, _, speech = line.partition("：")
+                if speaker.endswith(profile.name):
+                    continue
+                clauses = re.split(r"[。！？!?；;]", speech)
+                if any(len(part) >= 10 and part in response for part in clauses):
+                    reasons.append("copies_public_speech")
+                    text, guarded_emotion = "我還沒想好怎麼說。", "confused"
+                    break
         if intent in response or any(marker in response for marker in (
             "口吻與推理方式", "不是固定答案", "逐字複述", "逐字照抄", "只輸出 JSON", "你自己的經驗：",
             "本輪", "行為規劃", "幕後決策", "互動優先指示", "先說我觀察到的", "別急著計算公式",
@@ -368,6 +391,9 @@ class OllamaProvider(LLMProvider):
                     text = (f"{partner}，你也是不知道要先看哪個嗎？" if interaction == "peer_question"
                             else f"{partner}，你覺得剛才那個例子該怎麼看？")
                 guarded_emotion = "curious"
+        if "硬度" in teacher_message and "密度" not in teacher_message and mentions_density_formula(response):
+            reasons.append("unasked_relation")
+            text, guarded_emotion = "我不太確定重跟硬有什麼關係。", "confused"
         if _observing_weight(state, teacher_message, interaction) and any(
             mentions_density_formula(item) or re.search(r"公式|怎麼算|如何計算|除以|比值|比率", item)
             for item in (response, text)
@@ -491,12 +517,18 @@ class OllamaProvider(LLMProvider):
             instruction = "只說今天要上的單元名稱。"
         if interaction in ("auto", "standard") and "克" in teacher_message and "發現什麼" in teacher_message:
             instruction = "先指出前後哪個數字變了，或說出一個你看不懂的地方。"
+        if "硬度" in teacher_message and "密度" not in teacher_message:
+            instruction = "老師在問重跟硬有沒有關係。用自己的觀察回答，不要背密度公式。"
         if state.recent_public_question:
             if interaction in ("auto", "standard"):
-                system_prompt += f"\n{state.recent_public_question}"
-                instruction = "回應同學剛才的說法，挑一點說你同不同意或哪裡不確定，講出自己的理由。"
-            else:
-                system_prompt += f"\n這輪大家正在討論的題目：{state.recent_public_question}"
+                instruction = "只挑同學最後說的一點，講你自己的理由或疑問。別先重述他的例子。用我來說，最多 30 字。"
+            elif interaction == "ask_peer":
+                instruction += " 接著剛才的題目問同學。"
+        if state.public_history:
+            system_prompt += (
+                "\n公開對話只供回想，別人的經驗和猜測不代表你的想法。"
+                "輪到你時只說一句自己的話，省略姓名和旁白。"
+            )
         if "看到什麼" in teacher_message and "克" in teacher_message:
             instruction = "先講一個你從秤上數字看出的差別，或說明你看不懂哪個數字。"
         if observing:
@@ -509,12 +541,20 @@ class OllamaProvider(LLMProvider):
             if item.get("speaker_type") == "student":
                 content = f"同學{item['speaker_name']}說：{content}"
             messages.append({"role": item["role"], "content": content})
-        messages.append(
-            {
-                "role": "user",
-                "content": f"教學主題：{topic}\n{speaker}剛才說：{teacher_message}",
-            }
-        )
+        context = [f"教學主題：{topic}"]
+        if state.public_history:
+            context.extend(("最近的公開對話", *state.public_history))
+        if state.recent_public_question:
+            reference = state.recent_public_question
+            if interaction in ("auto", "standard"):
+                if not any(line.endswith(reference.replace("剛才說：", "：", 1)) for line in state.public_history):
+                    context.append(reference)
+            elif reference != teacher_message and not any(line.endswith(f"教師：{reference}") for line in state.public_history):
+                context.append(f"這輪大家正在討論的題目：{reference}")
+        context.append(f"{speaker}剛才說：{teacher_message}")
+        if state.public_history:
+            context.append("輪到你了。用自己的話回答上面最後一句。")
+        messages.append({"role": "user", "content": "\n".join(context)})
         try:
             raw_response, raw_emotion = self._chat(messages)
         except InvalidStudentOutput:
@@ -539,6 +579,9 @@ class OllamaProvider(LLMProvider):
             )
 
         feedback = {
+            "unasked_relation": "回到老師問的重量和硬度，說你自己的猜想或疑問",
+            "speaker_label": "用第一人稱直接說話，省略姓名和冒號",
+            "copies_public_speech": "不要重複別人的原句，挑一點說你自己的理由或疑問",
             "unasked_calculation": "這題只在觀察重量，請接著談秤上的數字或輕重",
             "contradictory_familiarity": "只說一個答案，有印象就說在哪裡見過，不確定也可以",
             "unasked_definition": "老師只問有沒有聽過，回答有或沒有就好，別說定義或算法",
@@ -562,7 +605,11 @@ class OllamaProvider(LLMProvider):
             "answers_comparison_instead_of_definition": "教師問定義，但回答改成比較物體",
         }
         retry_messages = list(messages)
-        if raw_response is not None and not {"premature_formula", "unasked_definition", "unasked_calculation", "reads_internal_instructions"}.intersection(first_failures):
+        omit_retry_context = {
+            "premature_formula", "unasked_definition", "unasked_calculation", "unasked_relation",
+            "reads_internal_instructions", "copies_public_speech", "speaker_label",
+        }
+        if raw_response is not None and not omit_retry_context.intersection(first_failures):
             retry_messages.append({
                 "role": "assistant",
                 "content": json.dumps({"response": raw_response, "emotion": raw_emotion}, ensure_ascii=False),

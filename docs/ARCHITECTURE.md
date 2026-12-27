@@ -34,24 +34,25 @@
   -> POST /api/sessions/{id}/messages（message + 選填 model）
   -> main.send_message()
   -> ClassroomService.send_teacher_message()
-       -> Database 讀取 session 與五位學生狀態
-       -> _choose_student() 選擇回應者
+       -> Database 讀取 session、公開事件與五位學生狀態
+       -> _choose_student() 處理點名，auto 模式由 dialogue.decide() 決定接話或沉默
        -> stage_teacher_evidence() 辨識概念關係與理解檢核，只暫存、不更新
-       -> Database 寫入教師事件與 pending learning_update
-       -> ResilientProvider.reply()
+       -> recent_public_history() 取前四輪公開發言，準備教師事件
+       -> 依指定來源呼叫 Ollama、mock 或 ResilientProvider
             -> build_behavior_plan() 先分類教師動作，再讀取概念與參與／情緒規劃本輪行為
-            -> OllamaProvider.reply() 只加入相同教師動作的角色示例後生成
+            -> OllamaProvider.reply() 組合角色示例、個人記憶、近期公開對話與當輪發言
                  -> 第一次合格：raw_ollama
                  -> 第一次不合格（含未明示比較條件）：附失敗原因重試一次
                  -> 重試合格：retried
                  -> 重試仍失敗：deterministic Guard，標為 guarded
-            -> 失敗時 MockProvider.reply()
+            -> 僅 ResilientProvider 在模型失敗時回退至 MockProvider
        -> confirm_learning_from_response()
             -> 排除 Guard 與 fallback 代寫
             -> 檢查學生是否用自己的話表達命中概念
             -> 成功才提交概念／迷思各一級
        -> update_engagement_after_response() 有界更新參與／情緒
-       -> Database 保存該學生記憶與學生事件
+       -> auto 模式可追加一次同儕接話
+       -> Database.commit_turn() 一次保存整輪事件及發言者狀態
        -> snapshot() 回傳完整課堂狀態
   -> app.js 重新渲染學生卡與逐字稿
 ```
@@ -62,7 +63,8 @@
 - `StudentState` 是每個 session 獨立的可變狀態：迷思強度、參與次數、最後發言輪次、短期記憶、概念／迷思與參與／情緒。
 - `concept_mastery` 保存五項 0–3 熟練度；`misconception_beliefs` 保存具名 0–3 迷思。`misconception_strength` 與角色主要迷思同步，供舊程式與報告相容。
 - `student_states.concept_state_json` 保存 `mastery`、`beliefs` 與 `engagement` 三組 map。舊 row 缺少 engagement 時依角色補值，不新增 schema、不刪改其他欄位。
-- 記憶寫回 SQLite 時只保留最近 8 筆；送入模型時使用最近 6 筆。
+- 個人記憶寫回 SQLite 時保留最近 8 筆，送入模型時使用最近 6 筆。
+- 前四輪公開對話逐次從同堂事件還原，僅供當輪生成。模型取得發言者、輪次和實際送出的文字，未採用的回答與其他學生的私人記憶不會傳入。
 - 每輪教師與學生事件共用同一個 `turn_number`。
 - 學生事件 metadata 記錄 `model`、`behavior_type`、`behavior_plan`、`generation_attempts`、`retry_count`、`guarded` 與 `guard_reason`，因此不改 SQLite schema 也能分開分析第一次生成、重試與系統改寫。
 - density-v4.5 的教師事件保存 pending `learning_update`；學生事件保存最終確認結果、更新後概念／迷思、`fallback_used`、`engagement_state` 與 `engagement_update`。兩者不可再視為同一份更新結果。

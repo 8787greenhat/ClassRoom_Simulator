@@ -14,6 +14,26 @@ from .models import StudentProfile, StudentState
 from .roles import PROFILES_BY_ID, STUDENT_PROFILES
 
 
+PUBLIC_HISTORY_TURNS = 4
+
+
+def recent_public_history(events: list[dict], turn: int) -> tuple[str, ...]:
+    """Project delivered speech only, including teacher turns without a reply."""
+    lines = []
+    for event in events:
+        if event["turn_number"] < turn - PUBLIC_HISTORY_TURNS:
+            continue
+        if event["speaker_type"] == "teacher":
+            speaker = "教師"
+        elif event["speaker_type"] == "student" and event["metadata"].get("behavior_type") != "silent":
+            speaker = PROFILES_BY_ID[event["speaker_id"]].name
+        else:
+            continue
+        speech = " ".join(event["content"].split())
+        lines.append(f"第{event['turn_number']}輪 {speaker}：{speech}")
+    return tuple(lines)
+
+
 def question_target(text: str, speaker_id: str) -> str | None:
     """Route only a direct question addressed to one identifiable listener."""
     if not re.search(r"[？?]", text):
@@ -177,6 +197,7 @@ class ClassroomService:
         )
         state = states[profile.id]
         state.public_formula = public_formula
+        state.public_history = recent_public_history(history, turn)
         if mode == "ask_peer" and history:
             state.recent_public_question = next(
                 (e["content"] for e in reversed(history) if e["speaker_type"] == "teacher"), ""
@@ -223,6 +244,7 @@ class ClassroomService:
             peer_state = states[target]
             peer_state.public_formula = message if mentions_density_formula(message) else public_formula
             peer_state.recent_public_question = state.recent_public_question or message
+            peer_state.public_history = state.public_history
             answer = self._student_event(session, turn, peer, peer_state, student["content"],
                                          selected_provider, {}, peer_mode, profile.name)
             answer["metadata"]["target_id"] = profile.id

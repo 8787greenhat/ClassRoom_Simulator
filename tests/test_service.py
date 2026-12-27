@@ -215,7 +215,7 @@ class ClassroomServiceTests(unittest.TestCase):
         self.assertNotIn("質量÷體積", str(chat.call_args_list[0].args[0]))
         self.assertNotIn("公式", question["content"])
 
-    def test_peer_can_see_the_public_example_without_receiving_private_history(self):
+    def test_peer_sees_public_history_without_receiving_private_history(self):
         sid = self.service.create_session()["session"]["id"]
         self.service.send_teacher_message(sid, "小安，說說你的想法。", InteractionProvider("我不知道。"))
         self.service.send_teacher_message(sid, "小安，一大塊木頭跟一小塊鐵，哪個比較重？", InteractionProvider("我猜木頭。"))
@@ -225,7 +225,8 @@ class ClassroomServiceTests(unittest.TestCase):
             self.service.send_teacher_message(sid, "小哲，你想問同學哪個地方？", OllamaProvider(), interaction="auto")
         for call in chat.call_args_list:
             self.assertIn("一大塊木頭跟一小塊鐵", str(call.args[0]))
-            self.assertNotIn("我不知道。", str(call.args[0]))
+            self.assertIn("第1輪 小安：我不知道。", call.args[0][-1]["content"])
+            self.assertNotIn("金屬螺絲", str(call.args[0]))
 
     def test_teacher_invitation_to_ask_sets_the_question_mode(self):
         sid = self.service.create_session()["session"]["id"]
@@ -326,7 +327,7 @@ class ClassroomServiceTests(unittest.TestCase):
                     )
                     self.assertEqual(result["events"][1]["speaker_id"], expected)
 
-    def test_named_student_receives_only_latest_delivered_opinion(self):
+    def test_named_student_sees_public_history_and_latest_delivered_opinion(self):
         sid = self.service.create_session()["session"]["id"]
         self.service.send_teacher_message(sid, "小安，你怎麼想？", InteractionProvider("我猜是木頭。"))
         self.service.send_teacher_message(sid, "小安，再說說看。", InteractionProvider("螺絲比較硬。"))
@@ -335,12 +336,54 @@ class ClassroomServiceTests(unittest.TestCase):
                 sid, "小明，你同意小安的想法嗎？可以說說你的理由嗎？", OllamaProvider(), interaction="auto",
             )
         prompt = str(chat.call_args_list[0].args[0])
-        self.assertIn("小安剛才說：螺絲比較硬。", prompt)
-        self.assertNotIn("我猜是木頭。", prompt)
+        self.assertEqual(prompt.count("螺絲比較硬。"), 1)
+        self.assertIn("第1輪 小安：我猜是木頭。", prompt)
+        self.assertIn("第2輪 小安：螺絲比較硬。", prompt)
         self.assertEqual(result["events"][-1]["speaker_id"], "typical")
         state = next(s["state"] for s in result["students"] if s["id"] == "typical")
         self.assertEqual(len(state["memory"]), 2)
         self.assertNotIn("螺絲比較硬", str(state["memory"]))
+
+    def test_public_history_covers_four_turns_and_keeps_private_memory_separate(self):
+        sid = self.service.create_session()["session"]["id"]
+        self.service.send_teacher_message(sid, "小安，先猜猜看。", InteractionProvider("第一個猜測。"))
+        self.service.send_teacher_message(sid, "小明，先猜猜看。", InteractionProvider("自己的猜測。"))
+        self.service.send_teacher_message(sid, "翻開課本，先不要回答。", interaction="auto")
+        self.service.send_teacher_message(sid, "小安，剛才你看到什麼？", InteractionProvider("鐵塊比較重。"))
+        self.service.send_teacher_message(sid, "小哲，你覺得呢？", InteractionProvider("我還沒想好。"))
+        with patch.object(OllamaProvider, "_chat", return_value=("我覺得要看大小。", "neutral")) as chat:
+            result = self.service.send_teacher_message(sid, "小明，你怎麼想？", OllamaProvider(), interaction="auto")
+
+        messages = chat.call_args.args[0]
+        public = messages[-1]["content"]
+        self.assertNotIn("第一個猜測", public)
+        self.assertIn("第2輪 小明：自己的猜測。", public)
+        self.assertIn("第3輪 教師：翻開課本，先不要回答。", public)
+        self.assertIn("第4輪 小安：鐵塊比較重。", public)
+        self.assertIn("第5輪 小哲：我還沒想好。", public)
+        self.assertLess(public.index("第2輪"), public.index("第5輪"))
+        self.assertIn("教師剛才說：小明，你怎麼想？", public)
+        self.assertEqual([item["content"] for item in messages[1:-1]], ["小明，先猜猜看。", "自己的猜測。"])
+        states = {s["id"]: s["state"] for s in result["students"]}
+        self.assertEqual(len(states["typical"]["memory"]), 4)
+        self.assertNotIn("鐵塊比較重", str(states["typical"]["memory"]))
+        self.assertNotIn("public_history", states["typical"])
+        self.assertEqual(states["reserved"]["memory"], [])
+
+    def test_public_history_uses_delivered_words_only_and_is_session_scoped(self):
+        sid = self.service.create_session()["session"]["id"]
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("密度就是質量和體積的比嗎？", "neutral"), ("有啊，我看過。", "neutral"),
+            ("我沒印象耶。", "neutral"), ("好像有。", "neutral"),
+        ]) as chat:
+            self.service.send_teacher_message(sid, "小安，你聽過密度嗎？", OllamaProvider())
+            self.service.send_teacher_message(sid, "小明，你有印象嗎？", OllamaProvider())
+            other = self.service.create_session()["session"]["id"]
+            self.service.send_teacher_message(other, "小明，你聽過密度嗎？", OllamaProvider())
+        public = chat.call_args_list[2].args[0][-1]["content"]
+        self.assertIn("第1輪 小安：有啊，我看過。", public)
+        self.assertNotIn("質量和體積的比", public)
+        self.assertNotIn("有啊，我看過。", str(chat.call_args_list[3].args[0]))
 
     def test_memory_is_isolated_by_student(self):
         snapshot = self.service.create_session()
