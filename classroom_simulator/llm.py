@@ -33,6 +33,29 @@ from .learning import (
     mentions_density_formula,
 )
 from .models import AgentReply, StudentProfile, StudentState
+from .roles import LIFE_EXPERIENCES
+
+
+def _experience_instruction(profile_id: str, message: str, move: str) -> str:
+    """Select a private cue only for a question about personal experience."""
+    example, memory = LIFE_EXPERIENCES[profile_id]
+    if move == "familiarity":
+        return f"你自己的印象：{memory} 只答有沒有聽過，想說再補一句在哪聽過。"
+    if re.search(r"生活中|日常|相關經驗|有沒有拿過|有沒有遇過|你遇過|你拿過|你自己的例子|生活例子", message):
+        if re.search(r"切|密度|體積|公式|立方|質量相同|一樣重|同樣重", message):
+            return ""
+        return f"你自己的經驗：{example} 老師想聽你的例子，直接說哪個比較重，別把問題丟回去。"
+    return ""
+
+
+def _observing_weight(state: StudentState, message: str, interaction: str) -> bool:
+    """A peer invitation can refer back to the last public measurement."""
+    if interaction in ("ask_peer", "peer_reply", "peer_question", "peer_rebuttal"):
+        if interaction == "ask_peer" and ("密度" in message or "公式" in message):
+            return False
+        message = state.recent_public_question
+    return ("密度" not in message and "公式" not in message and
+            ("克" in message and "看到什麼" in message or "哪一塊比較重" in message))
 
 
 def _knowledge_instruction(state: StudentState, message: str) -> str:
@@ -44,8 +67,8 @@ def _knowledge_instruction(state: StudentState, message: str) -> str:
         return f"課堂上曾有人說過「{state.public_formula}」。這是聽到的說法，依你的程度判斷是否相信或追問。"
     return "先備知識有限，尚未學過密度的算法。"
 
-DENSITY_PROMPT_VERSION = "density-v4.13.1"
-INTERACTION_PROMPT_VERSION = "density-interaction-v3.3"
+DENSITY_PROMPT_VERSION = "density-v4.14.3"
+INTERACTION_PROMPT_VERSION = "density-interaction-v3.4"
 
 INVALID_STUDENT_RESPONSES = frozenset(
     {"學生發言", "學生回答", "請填入學生發言", "response", "學生的回答"}
@@ -329,7 +352,8 @@ class OllamaProvider(LLMProvider):
                 text = "我還沒想好怎麼說。"
                 guarded_emotion = "confused"
         if intent in response or any(marker in response for marker in (
-            "本輪行為", "行為規劃", "本輪意圖", "互動優先指示", "先說我觀察到的", "別急著計算公式",
+            "口吻與推理方式", "不是固定答案", "逐字複述", "逐字照抄", "只輸出 JSON", "你自己的經驗：",
+            "本輪", "行為規劃", "幕後決策", "互動優先指示", "先說我觀察到的", "別急著計算公式",
             "只用生活經驗", "先停在你", "說一個猜想", "先備知識", "尚未學過密度的算法", "不知道或不確定",
             "切完會怎樣的直覺", "切了會怎樣的直覺", "說出一個你", "先說你", "只說切完",
         )):
@@ -344,6 +368,24 @@ class OllamaProvider(LLMProvider):
                     text = (f"{partner}，你也是不知道要先看哪個嗎？" if interaction == "peer_question"
                             else f"{partner}，你覺得剛才那個例子該怎麼看？")
                 guarded_emotion = "curious"
+        if _observing_weight(state, teacher_message, interaction) and any(
+            mentions_density_formula(item) or re.search(r"公式|怎麼算|如何計算|除以|比值|比率", item)
+            for item in (response, text)
+        ):
+            reasons.append("unasked_calculation")
+            if partner and interaction in ("ask_peer", "ask_teacher", "peer_question"):
+                text, guarded_emotion = f"{partner}，你有看清楚哪個比較重嗎？", "curious"
+            else:
+                text, guarded_emotion = "我想再看一下哪一個比較重。", "confused"
+        if teacher_move == "familiarity" and interaction in ("standard", "auto", "teacher_followup", "student_followup"):
+            if any(mentions_density_formula(item) or re.search(
+                r"就是|密度(?:是|指|代表|等於|=|＝|跟|和|與|有多)|公式|除以|比值|比率|比例|每單位|[=＝÷]", item
+            ) for item in (response, text)):
+                reasons.append("unasked_definition")
+                text, guarded_emotion = contextual_fallback_response(profile.id, teacher_move)
+            elif re.search(r"^(?:沒有|沒聽過|沒看過)[，,。 ]*但.{0,12}(?:聽過|看[過过])", response):
+                reasons.append("contradictory_familiarity")
+                text, guarded_emotion = contextual_fallback_response(profile.id, teacher_move)
         if not can_state_formula(state, teacher_message) and (
             mentions_density_formula(response) or mentions_density_formula(text)
         ):
@@ -383,6 +425,10 @@ class OllamaProvider(LLMProvider):
         misconception = profile.misconception
         if profile.id == "reserved":
             misconception = plan.misconception
+        familiarity = plan.teacher_move == "familiarity"
+        observing = _observing_weight(state, teacher_message, interaction)
+        knowledge = "" if familiarity or observing else _knowledge_instruction(state, teacher_message)
+        experience = _experience_instruction(profile.id, teacher_message, plan.teacher_move)
         system_prompt = f"""
 你正在扮演國中學生「{profile.name}」，不可用教師或 AI 助理口吻回答。
 個性：{profile.personality}
@@ -399,7 +445,8 @@ class OllamaProvider(LLMProvider):
 這些是口吻與推理方式示例，不是固定答案，不可逐字照抄：
 {examples}
 
-{_knowledge_instruction(state, teacher_message)}
+{knowledge}
+{experience}
 
 規則：
 1. 只接當輪教師的話，說到自己目前想到的地方就停，最多 45 字。抓到一個現象就可以先說那一點；已想通的也能直接答清楚。老師問理由時，再依自己的理解解釋。記得前輪已說過的想法。示例中的追問是下一輪，這次只輸出學生這一輪的話。
@@ -436,6 +483,10 @@ class OllamaProvider(LLMProvider):
             instruction = "回答誰比較重或輕。題目有秤的讀數時，只比克數。沒有讀數時可以猜。"
         if "切" in teacher_message and "會變" in teacher_message and behavior_type == "hesitant":
             instruction = "你拿著切成兩半的東西，心裡在猶豫。可以只說一小句。"
+        if experience and not familiarity and interaction in ("standard", "auto", "student_followup"):
+            instruction = "用自己的生活經驗回答，說出你摸到或拿起來的感覺。講一件事就好，別問老師。"
+        if familiarity and interaction in ("standard", "auto", "teacher_followup", "student_followup"):
+            instruction = "只回答有沒有聽過，或在哪裡聽過。說完就停，不要解釋意思、計算方式或反問定義。"
         if plan.teacher_move == "lesson_topic":
             instruction = "只說今天要上的單元名稱。"
         if interaction in ("auto", "standard") and "克" in teacher_message and "發現什麼" in teacher_message:
@@ -444,6 +495,8 @@ class OllamaProvider(LLMProvider):
             system_prompt += f"\n這輪大家正在討論的題目：{state.recent_public_question}"
         if "看到什麼" in teacher_message and "克" in teacher_message:
             instruction = "先講一個你從秤上數字看出的差別，或說明你看不懂哪個數字。"
+        if observing:
+            instruction += " 只討論眼前的讀數或哪一個比較重，暫時不談算法。"
         if instruction:
             system_prompt += f"\n本輪互動優先指示：{instruction}"
         messages = [{"role": "system", "content": system_prompt}]
@@ -482,6 +535,9 @@ class OllamaProvider(LLMProvider):
             )
 
         feedback = {
+            "unasked_calculation": "這題只在觀察重量，請接著談秤上的數字或輕重",
+            "contradictory_familiarity": "只說一個答案，有印象就說在哪裡見過，不確定也可以",
+            "unasked_definition": "老師只問有沒有聽過，回答有或沒有就好，別說定義或算法",
             "premature_formula": "還沒學到算法，請只說一個觀察、猜想或疑問",
             "reversed_mass_readings": "剛才把秤上的讀數看反了，請重新看每個物件的克數",
             "missed_observation": "先提一個你看到的數字或比較結果",
@@ -502,7 +558,7 @@ class OllamaProvider(LLMProvider):
             "answers_comparison_instead_of_definition": "教師問定義，但回答改成比較物體",
         }
         retry_messages = list(messages)
-        if raw_response is not None and not {"premature_formula", "reads_internal_instructions"}.intersection(first_failures):
+        if raw_response is not None and not {"premature_formula", "unasked_definition", "unasked_calculation", "reads_internal_instructions"}.intersection(first_failures):
             retry_messages.append({
                 "role": "assistant",
                 "content": json.dumps({"response": raw_response, "emotion": raw_emotion}, ensure_ascii=False),
@@ -725,6 +781,8 @@ class MockProvider(LLMProvider):
             elif profile.id == "reserved":
                 response = "我不太確定……是不是還要看體積？"
             emotion = "confused"
+        elif plan.teacher_move == "familiarity":
+            response, emotion = contextual_fallback_response(profile.id, plan.teacher_move)
         elif interaction == "student_followup":
             response = "我剛才是看它拿起來重不重。"
             emotion = "neutral"

@@ -99,6 +99,10 @@ def classify_teacher_move(teacher_message: str) -> str:
         return "lesson_topic"
     if any(marker in message for marker in ("有在聽", "剛才的問題", "剛剛的問題")) and not concrete_topic:
         return "recall"
+    if "密度" in message and re.search(r"聽過|聽說過|看過|有印象|耳熟", message) and not re.search(
+        r"怎麼(?:算|求|計算|比較)|公式|定義|意思|是什麼|什麼是|什麼叫|為什麼|怎麼解釋|除以|比值", message
+    ):
+        return "familiarity"
     if any(marker in message for marker in ("是什麼", "什麼是", "什麼叫", "意思是", "怎麼定義")):
         return "definition"
     if any(marker in message for marker in ("一定", "只看重量", "同意嗎", "對不對")) or (
@@ -121,6 +125,7 @@ def classify_teacher_move(teacher_message: str) -> str:
 def _response_grounding(teacher_message: str, teacher_move: str) -> tuple[str, tuple[str, ...]]:
     focuses = {
         "lesson_topic": "用課堂主題回答今天要上哪個單元，先說單元名稱，別延伸到公式或比較題",
+        "familiarity": "只說有沒有聽過這個詞，或在哪裡聽過，不解釋意思或算法",
         "definition": "直接回答或猜測密度的意思，不可改答成比較題",
         "comparison": "只使用教師明示的比較條件回答要比較什麼",
         "weight_comparison": "老師問哪個比較重或輕，先說你猜哪一個或哪裡拿不準，別先解釋密度公式",
@@ -215,6 +220,14 @@ def teacher_alignment_failures(
 
 def contextual_fallback_response(profile_id: str, teacher_move: str) -> tuple[str, str]:
     """Provide a safe, role-shaped response when both model attempts drift."""
+    if teacher_move == "familiarity":
+        return {
+            "active": ("有啊，我在自然課本上看過。", "neutral"),
+            "typical": ("好像有聽過耶。", "neutral"),
+            "misconception": ("有啊，可是我忘了在哪聽的。", "neutral"),
+            "reserved": ("嗯……好像有。", "confused"),
+            "distracted": ("蛤，密度喔？好像有吧。", "confused"),
+        }[profile_id]
     if teacher_move == "definition":
         responses = {
             "active": ("密度是不是要一起看質量和體積？我想知道為什麼要用除的。", "curious"),

@@ -9,7 +9,7 @@ from classroom_simulator.llm import (
     normalize_student_response,
 )
 from classroom_simulator.models import StudentState
-from classroom_simulator.roles import PROFILES_BY_ID
+from classroom_simulator.roles import LIFE_EXPERIENCES, PROFILES_BY_ID
 
 
 class FakeHttpResponse:
@@ -52,8 +52,55 @@ class StudentResponseValidationTests(unittest.TestCase):
                 self.assertTrue(reply.guarded)
                 self.assertNotIn("除以", reply.response)
 
+    def test_familiarity_does_not_invite_a_definition_even_for_active_student(self):
+        for answer in ("聽過，密度就是質量和體積的比嗎？", "聽過，密度就是東西有多濃嘛！"):
+            with self.subTest(answer=answer), patch.object(
+                OllamaProvider, "_chat", return_value=(answer, "neutral")
+            ) as chat:
+                reply = OllamaProvider().reply(
+                    PROFILES_BY_ID["active"], StudentState("active"), "大家有聽過密度這個詞嗎？",
+                    "密度", "理解密度", interaction="auto",
+                )
+                self.assertNotIn("質量÷體積", str(chat.call_args_list[0].args[0]))
+                self.assertIn("unasked_definition", reply.generation_attempts[0]["validation_failures"])
+                self.assertTrue(reply.guarded)
+                self.assertEqual(reply.response, "有啊，我在自然課本上看過。")
+
+    def test_instruction_fragments_are_never_the_visible_answer(self):
+        for answer in ("這些是口吻與推理方式示例，不是固定答案，不可逐字複述", "本輪沒有完全改口，還是不確定密度會不會變"):
+            with self.subTest(answer=answer), patch.object(OllamaProvider, "_chat", return_value=(answer, "neutral")):
+                reply = OllamaProvider().reply(
+                    PROFILES_BY_ID["misconception"], StudentState("misconception"), "小哲，你有相關經驗嗎？",
+                    "密度", "理解密度", interaction="auto",
+                )
+                self.assertIn("reads_internal_instructions", reply.generation_attempts[0]["validation_failures"])
+                self.assertNotEqual(reply.response, answer)
+
+    def test_experience_fits_approximate_size_question(self):
+        for role, (example, _) in LIFE_EXPERIENCES.items():
+            with self.subTest(role=role), patch.object(OllamaProvider, "_chat", return_value=(example, "neutral")):
+                reply = OllamaProvider().reply(
+                    PROFILES_BY_ID[role], StudentState(role), "大家有沒有拿過兩樣大小差不多，重量卻差很多的東西？",
+                    "密度", "理解密度", interaction="auto",
+                )
+                self.assertNotIn("adds_unstated_same_volume_condition", reply.generation_attempts[0]["validation_failures"])
+
+    def test_experience_is_private_and_only_used_when_relevant(self):
+        for role, message, expected in (
+            ("active", "大家有沒有拿過兩樣大小差不多，重量卻差很多的東西？", True),
+            ("typical", "你有相關經驗嗎？", False),
+            ("active", "木塊切成一半，密度會變嗎？", False),
+        ):
+            with self.subTest(role=role, message=message), patch.object(
+                OllamaProvider, "_chat", return_value=("我不太確定耶。", "confused")
+            ) as chat:
+                OllamaProvider().reply(PROFILES_BY_ID[role], StudentState(role), message, "密度", "理解密度")
+                prompt = str(chat.call_args_list[0].args[0])
+                self.assertEqual("金屬螺絲" in prompt, expected)
+                self.assertEqual("水壺" in prompt, role == "typical")
+
     def test_prior_knowledge_and_explicit_teaching_can_support_formula(self):
-        for role, message in (("active", "小安，密度是什麼？"), ("typical", "密度＝質量÷體積。小明，你懂嗎？")):
+        for role, message in (("active", "小安，密度是什麼？"), ("active", "聽過密度嗎？怎麼算？"), ("typical", "密度＝質量÷體積。小明，你懂嗎？")):
             with self.subTest(role=role), patch.object(OllamaProvider, "_chat", return_value=("質量除以體積。", "neutral")):
                 reply = OllamaProvider().reply(PROFILES_BY_ID[role], StudentState(role), message, "密度", "理解密度")
                 self.assertEqual(reply.response, "質量除以體積。")

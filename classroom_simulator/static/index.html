@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>試教課堂 · ClassRoom Simulator</title>
-  <link rel="stylesheet" href="/static/styles.css">
-  <script src="/static/hints.js" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=3">
+  <script src="/static/hints.js?v=3" defer></script>
   <script src="/static/voice.js?v=2" defer></script>
-  <script src="/static/app.js?v=2" defer></script>
+  <script src="/static/app.js?v=3" defer></script>
 </head>
 <body class="workspace">
   <header class="bar">
@@ -58,9 +58,10 @@
       <form id="message-form" class="composer">
         <div class="turn-line">
           <p id="turn-status" role="status" aria-atomic="true"></p>
+          <button type="button" id="board-button" aria-haspopup="dialog" disabled>教具與黑板</button>
           <button type="button" id="hint-button" aria-controls="hints" aria-expanded="false" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17h6m-5 4h4M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9"/></svg>
-            下一句可以怎麼問？
+            <span>下一句可以怎麼問？</span>
           </button>
         </div>
         <div id="voice-status" hidden>
@@ -99,5 +100,18 @@
       <div id="options"></div>
     </aside>
   </main>
+  <dialog id="board" aria-labelledby="board-title">
+    <div class="hint-title">
+      <strong id="board-title">教具與黑板</strong>
+      <button type="button" id="close-board" aria-label="關閉黑板">×</button>
+    </div>
+    <label for="material">選擇教具</label>
+    <select id="material"></select>
+    <div id="board-preview"></div>
+    <label for="board-text">板書</label>
+    <textarea id="board-text" maxlength="300" rows="2" placeholder="寫下要給學生看的內容"></textarea>
+    <p>送出草稿後，學生會讀到板書文字。圖片供你試教時參考。</p>
+    <button type="button" class="primary" id="use-board">加入草稿</button>
+  </dialog>
 </body>
 </html>

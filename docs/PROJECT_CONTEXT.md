@@ -29,6 +29,8 @@
 
 - density-v4.13.1 與 dialogue-v1.2 納入連續試教情境中的提問對象、同儕題目、數據及指令檢查。開發評測預設 Gemini 3.5 Flash-Lite，試教頁使用 Ollama。詳見 ADR-020 和[九堂試教對照](evaluations/2026-12-26-live-lessons.md)。
 
+- density-v4.14.3 與 density-interaction-v3.4 加入個別生活經驗、詞彙熟悉度與秤重觀察的回答限制。試教頁新增教具、板書及邀請學生互問，詳見 ADR-023。
+
 ## 研究焦點
 
 1. 多位學生角色是否能保持可辨識且一致的行為？

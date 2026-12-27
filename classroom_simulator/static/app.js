@@ -31,6 +31,12 @@ const elements = {
   roster: document.querySelector("#roster"),
   hints: document.querySelector("#hints"),
   hintButton: document.querySelector("#hint-button"),
+  boardButton: document.querySelector("#board-button"),
+  board: document.querySelector("#board"),
+  material: document.querySelector("#material"),
+  boardText: document.querySelector("#board-text"),
+  preview: document.querySelector("#board-preview"),
+  useBoard: document.querySelector("#use-board"),
   selectedHint: document.querySelector("#selected-hint"),
   options: document.querySelector("#options"),
   voice: document.querySelector("#voice-button"),
@@ -111,6 +117,7 @@ function setBusy(busy) {
   elements.students.querySelectorAll("button").forEach(button => { button.disabled = busy || !active; });
   elements.send.disabled = busy || !active || !elements.input.value.trim();
   elements.hintButton.disabled = busy || !active;
+  elements.boardButton.disabled = busy || !active;
   elements.topic.disabled = elements.objective.disabled = busy || active;
   elements.restart.disabled = busy;
   elements.restart.hidden = !state.snapshot || active;
@@ -137,8 +144,10 @@ function toggleHints(open) {
     label.textContent = hint.label;
     button.append(label, hint.text);
     button.addEventListener("click", () => {
-      if (elements.input.value.trim() && !confirm("要用這句提示取代目前的草稿嗎？")) return;
-      elements.input.value = hint.text;
+      const draft = elements.input.value;
+      const note = draft.match(/^【黑板】[^\n]+/)?.[0];
+      if (draft.trim() !== (note || "") && !confirm("要用這句提示取代目前的發言草稿嗎？")) return;
+      elements.input.value = note && !hint.text.startsWith("【黑板】") ? note + "\n" + hint.text : hint.text;
       state.hint = hint;
       elements.selectedHint.textContent = "已套用 · " + hint.label;
       toggleHints(false);
@@ -158,6 +167,54 @@ function clearDraft() {
   elements.input.value = "";
   toggleHints(false);
 }
+
+materials.forEach((item, index) => elements.material.add(new Option(item.title, index)));
+
+function previewBoard() {
+  const item = materials[elements.material.value];
+  elements.preview.innerHTML = item.picture;
+  elements.preview.hidden = !item.picture;
+  elements.boardText.value = item.text;
+  elements.useBoard.disabled = !item.text;
+}
+
+elements.boardButton.addEventListener("click", () => {
+  toggleHints(false);
+  const draft = elements.input.value;
+  const note = draft.match(/^【黑板】([^\n]+)/)?.[1];
+  const item = boardMaterial(draft);
+  elements.material.value = item ? materials.indexOf(item) : note ? materials.length - 1 : 0;
+  previewBoard();
+  if (note) {
+    elements.boardText.value = note;
+    elements.useBoard.disabled = false;
+  }
+  elements.board.showModal();
+});
+elements.material.addEventListener("change", previewBoard);
+elements.boardText.addEventListener("input", () => {
+  elements.useBoard.disabled = !elements.boardText.value.trim();
+  elements.preview.hidden = elements.boardText.value.trim() !== materials[elements.material.value].text;
+});
+document.querySelector("#close-board").addEventListener("click", () => elements.board.close());
+elements.useBoard.addEventListener("click", () => {
+  const item = materials[elements.material.value];
+  const text = elements.boardText.value.trim();
+  const draft = elements.input.value.replace(/^【黑板】[^\n]*\n?/, "");
+  const next = boardDraft(text, draft, text === item.text ? item.question : "");
+  if (next.length > elements.input.maxLength) {
+    elements.boardText.setCustomValidity("草稿會超過 2000 字，請縮短板書。");
+    elements.boardText.reportValidity();
+    elements.boardText.setCustomValidity("");
+    return;
+  }
+  elements.input.value = next;
+  elements.board.close();
+  setBusy(false);
+  elements.input.focus();
+  elements.input.setSelectionRange(next.length, next.length);
+  elements.input.scrollTop = elements.input.scrollHeight;
+});
 
 elements.hintButton.addEventListener("click", () => toggleHints(elements.hints.hidden));
 document.querySelector("#close-hints").addEventListener("click", () => {
@@ -187,12 +244,14 @@ elements.students.addEventListener("click", event => {
   const button = event.target.closest("[data-call]");
   if (!button || button.disabled) return;
   const name = button.dataset.call;
-  const draft = elements.input.value.replace(/^小[安明哲晴宇][，,]\s*/, "");
+  const note = elements.input.value.match(/^【黑板】[^\n]+/)?.[0];
+  const draft = (note ? elements.input.value.slice(note.length).trimStart() : elements.input.value)
+    .replace(/^小[安明哲晴宇][，,]\s*/, "");
   if (draft.length + name.length + 1 > elements.input.maxLength) {
     showError(new Error("草稿太長，請先縮短內容再點名。"));
     return;
   }
-  elements.input.value = name + "，" + draft;
+  elements.input.value = (note ? note + "\n" : "") + name + "，" + draft;
   elements.input.dispatchEvent(new Event("input"));
   toggleHints(false);
   if (matchMedia("(max-width: 760px)").matches) elements.roster.open = false;
@@ -224,6 +283,8 @@ function render(snapshot) {
     : last?.metadata?.interaction === "peer_reply" ? "同學已回答，輪到你接話"
     : "輪到你發言";
 
+  const suggestion = suggestions(snapshot)[0];
+  elements.hintButton.querySelector("span").textContent = "下一步 · " + suggestion.label;
   const expanded = new Set([...elements.students.querySelectorAll("details[open]")].map(card => card.dataset.id));
   document.querySelector("#student-count").textContent = snapshot.students.length + " 人";
   elements.students.innerHTML = snapshot.students.map((student) => {
@@ -276,13 +337,18 @@ function render(snapshot) {
         student_followup: "接續回答",
       }[event.metadata?.interaction] || (teacher && target ? `接續${target}的發言` : "");
       const label = interaction ? ` · ${escapeHtml(interaction)}` : "";
+      const [first, ...rest] = event.content.split("\n");
+      const board = teacher && first.startsWith("【黑板】");
+      const picture = board && boardMaterial(event.content)?.picture;
+      const speech = board ? rest.join("\n") : event.content;
       const hint = event.metadata?.hint_id ? " · 使用提示" : "";
       return `
         <article class="message ${teacher ? "teacher" : "student"}" style="--student-color:${student?.color || "#116758"}">
           ${teacher ? "" : `<span class="avatar" aria-hidden="true">${escapeHtml(student?.name.slice(-1) || "學")}</span>`}
           <div class="message-body">
             <div class="message-meta"><strong>${teacher ? "教師" : escapeHtml(student?.name || event.speaker_id)}</strong>${label} · 第 ${event.turn_number} 輪${hint} ${provider}${teacher ? "" : model}${teacher ? "" : behavior}${teacher ? "" : guarded}</div>
-            <div class="bubble">${escapeHtml(event.content)}</div>
+            ${board ? '<div class="board-note">' + (picture || "") + escapeHtml(first.slice(4)) + "</div>" : ""}
+            ${!speech ? "" : '<div class="bubble">' + escapeHtml(speech) + "</div>"}
           </div>
         </article>`;
     }).join("");

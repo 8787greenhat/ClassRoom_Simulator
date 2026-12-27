@@ -194,6 +194,27 @@ class ClassroomServiceTests(unittest.TestCase):
         self.assertEqual(end["events"][-1]["metadata"]["interaction"], "class_silence")
         self.assertEqual(len(provider.calls), 1)
 
+    def test_peer_invitation_keeps_the_board_observation_in_scope(self):
+        sid = self.service.create_session()["session"]["id"]
+        self.service.send_teacher_message(
+            sid, "【黑板】大小一樣的木塊重 6 克，鐵塊重 78 克。\n你從秤上的數字看到什麼？",
+            InteractionProvider("鐵塊比較重。"), interaction="auto",
+        )
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("小明，密度的公式是什麼？", "curious"), ("小明，密度的公式是什麼？", "curious"),
+            ("密度是質量除以體積。", "neutral"), ("鐵塊的數字比較大。", "neutral"),
+        ]) as chat:
+            result = self.service.send_teacher_message(
+                sid, "小安，剛才這題你有什麼想問同學的？", OllamaProvider(), interaction="auto", hint_id="peer",
+            )
+        question, answer = result["events"][-2:]
+        self.assertIn("unasked_calculation", question["metadata"]["guard_reason"])
+        self.assertEqual(question["metadata"]["interaction"], "ask_peer")
+        self.assertEqual(answer["metadata"]["interaction"], "peer_reply")
+        self.assertEqual(answer["content"], "鐵塊的數字比較大。")
+        self.assertNotIn("質量÷體積", str(chat.call_args_list[0].args[0]))
+        self.assertNotIn("公式", question["content"])
+
     def test_peer_can_see_the_public_example_without_receiving_private_history(self):
         sid = self.service.create_session()["session"]["id"]
         self.service.send_teacher_message(sid, "小安，說說你的想法。", InteractionProvider("我不知道。"))

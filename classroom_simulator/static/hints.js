@@ -1,4 +1,47 @@
-function suggestions({ events, students }) {
+const materials = [
+  {
+    title: "木塊和鐵塊",
+    text: "桌上有一塊木頭和一塊鐵，大小一樣。",
+    question: "大家猜猜哪一塊比較重？",
+    picture: '<img src="/static/density.png" alt="桌上的木塊、鐵塊、電子秤和尺">',
+  },
+  {
+    title: "秤重結果",
+    text: "大小一樣的木塊重 6 克，鐵塊重 78 克。",
+    question: "你從秤上的數字看到什麼？",
+    picture: '<div class="scales" aria-hidden="true"><span>木塊<b>6 g</b></span><span>鐵塊<b>78 g</b></span></div>',
+  },
+  {
+    title: "切半的橡皮擦",
+    text: "把一塊均勻的橡皮擦切成兩半。",
+    question: "切開之後，哪些地方變了？",
+    picture: '<div class="erasers" aria-hidden="true"><i></i>→<i></i><i></i></div>',
+  },
+  { title: "自由板書", text: "", question: "", picture: "" },
+];
+
+function boardDraft(text, draft, question) {
+  const note = text.trim().replace(/\s+/g, " ");
+  return ("【黑板】" + note + "\n" + (draft.trim() || question)).trimEnd();
+}
+
+function boardMaterial(content) {
+  const [line] = content.split("\n");
+  return materials.find(item => item.text && line === "【黑板】" + item.text);
+}
+
+function suggestions(snapshot) {
+  const options = nextQuestions(snapshot);
+  const last = snapshot.events.at(-1);
+  if (last?.speaker_type === "student" && ["answer", "student_followup", "teacher_followup"].includes(last.metadata?.interaction)
+      && !["silent", "off_topic", "distracted"].includes(last.metadata.behavior_type)) {
+    const speaker = snapshot.students.find(s => s.id === last.speaker_id);
+    if (speaker) options.push({ id: "peer", label: "請學生互問", text: speaker.name + "，剛才這題你有什麼想問同學的？" });
+  }
+  return options;
+}
+
+function nextQuestions({ events, students }) {
   const last = events.at(-1);
   if (!last) return [
     { id: "opening", label: "生活經驗", text: "大家有沒有拿過兩樣大小差不多，重量卻差很多的東西？" },
@@ -22,6 +65,16 @@ function suggestions({ events, students }) {
   const evidence = { id: "evidence", label: "追問理由", text: `${name}，你是根據什麼這樣想的？可以舉個例子嗎？` };
   const check = { id: "check", label: "確認理解", text: `${name}，可以用你自己的話說說看，怎麼比較兩個物體的密度嗎？` };
   const content = last.content;
+  const teacher = events.findLast(event => event.speaker_type === "teacher");
+  if (teacher && /聽過|看過|有印象/.test(teacher.content) && /密度/.test(teacher.content)
+      && !/怎麼算|什麼是|是什麼|意思|公式/.test(teacher.content) && interaction === "answer") {
+    return [
+      { id: "clarify", label: "連結經驗", text: /課本|上課|自然課|家裡|同學/.test(content)
+        ? name + "，你還記得當時在講什麼嗎？" : name + "，你是在哪裡聽過的？" },
+      { id: "opening", label: "拿出教具", text: boardDraft(materials[0].text, "", materials[0].question) },
+      invite,
+    ];
+  }
   const cutting = /切|分成|一半|掰|剪/.test(content);
   const mass = /重|輕|質量|重量/.test(content);
   const volume = /體積|大小|大塊|小塊/.test(content);
@@ -58,4 +111,4 @@ function suggestions({ events, students }) {
   return [evidence, invite, check];
 }
 
-if (typeof module !== "undefined") module.exports = { suggestions };
+if (typeof module !== "undefined") module.exports = { suggestions, boardDraft, boardMaterial, materials };
