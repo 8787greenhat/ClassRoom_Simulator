@@ -2,31 +2,27 @@
 
 ## 專案目標
 
-本專題以國中自然科「密度」為第一個受控單元，模擬五位具有不同程度、個性、參與方式與常見迷思的學生 Agent，供師培生練習班級教學。現階段先驗證 Prompt 與角色狀態；RAG、同儕互動及教學評價依 `docs/ROADMAP.md` 分階段加入。
+本專題以國中自然科「密度」為第一個受控單元，模擬五位具有不同程度、個性、參與方式與常見迷思的學生 Agent，供師培生練習班級教學。現階段驗證 Prompt、角色狀態與同儕互動。教材 RAG 及教學評價依 `docs/ROADMAP.md` 分階段加入。
 
 原始 proposal 的持久化摘要與目前取捨記錄在 `docs/PROJECT_CONTEXT.md` 的「Proposal 對齊基準」。若新功能與該基準衝突，先提出差異與影響，不可只依對話記憶自行改變研究方向。
 
-## 目前開發基線（2026-11-24）
+## 目前開發基線（2026-12-27）
 
-- 不在本檔固定 Git commit；每次開始以實際 `git status --short --branch`、`git log -1` 與最新 `docs/DEVELOPMENT_LOG.md` 為準。
-- 目前 Prompt 版本為 `density-v4.6`、evaluator 為 `2.1`，預設模型仍為 Ollama `qwen2.5:3b`；網頁可逐輪選擇本機已安裝模型，事件會記錄實際模型。空回應、JSON placeholder 等無效輸出會交由 `ResilientProvider` 使用 deterministic mock fallback。
-- density-v4.6 先分類教師動作（定義、比較、解釋、應用、迷思檢核、回想或一般），再建立回答焦點；只注入同題型角色示例，並拒絕模型擅自加入「質量相同／體積相同」等未明示條件。這是窄版情境對齊，不是完整語意理解。
-- density-v4.5 將教師證據與學生表現分成兩階段：教師說明只暫存，學生成功用自己的話表達對應關係後才逐項更新一級；Guard 與 fallback 代寫不得確認學習。每位學生另有五項 0–1 參與／情緒狀態，會直接影響沉默、猶豫及回答行為。
-- 五位學生已有獨立 session 狀態；密度概念與迷思信念均為 0–3。舊 `misconception_strength` 保留為主要迷思的相容鏡像，每次只有對應證據加理解檢核才可變動一級。
-- 分心角色已有 `distracted`、`off_topic`、`imaginative`、`redirected` 等受控行為；這是國中生課堂干擾模型，不代表已完成小學生年齡或語言模型。
-- `classroom_scenario.py` 提供固定 10 輪完整課堂。2026-11-10 density-v4.2 歷史回歸為硬性 10/10，其中 7 輪 raw Ollama、2 輪 guarded、1 輪 fallback；人工檢查仍發現回答不完整與角色漂移。2026-11-23 density-v4.3 只完成 7B baseline 5 案例 smoke（5/5、全為 raw），不可當成真實度改善證據。
-- 自動測試基線為 124 項全數通過。holdout v1 共 50 次，硬性規則 29/50；37 次 raw Ollama、13 次 guarded。完整報告見 `docs/evaluations/2026-11-10-density-holdout-v1.md`。
-- 自動分數不是學生真實度或模型原生成功率。任何報告都必須分開列出 raw Ollama、guarded 與 fallback，並保留 `human_review`；已使用的 holdout 不得再用於調參後宣稱改善。
-- 2026-11-10 baseline A/B 各 50 次：3B 29/50（58%，平均 2.58 秒，14 guarded），7B 38/50（76%，平均 5.16 秒，5 guarded）；兩者均無 error。這是 evaluator 2.1 硬性規則結果，不是人工真實度。正式比較見 `docs/evaluations/2026-11-10-qwen2.5-3b-vs-7b.md`。
+- 每次開始以實際 `git status --short --branch`、`git log -1` 與最新 `docs/DEVELOPMENT_LOG.md` 為準。學生 Prompt 為 `density-v4.14.3`，互動 Prompt 為 `density-interaction-v3.4`，對話中樞為 `dialogue-v1.2`，評測器為 `2.1`。
+- 網頁試教預設 Ollama `qwen2.5:3b`，可逐輪選擇本機已安裝模型或明確選用 mock。指定 Ollama 時，生成失敗保留草稿供重試。省略 `provider` 的 API 呼叫可由 `ResilientProvider` 回退至 mock。事件記錄實際來源、模型及生成嘗試。
+- 固定角色情境、連續試教開發評測及評測觀察台預設 Gemini `gemini-3.5-flash-lite`。只送合成題目與學生提示。共用請求間隔至少 20 秒，HTTP 429 後至少等 65 秒，遵守伺服器要求的更長等待時間。重試和同儕接話也計入。
+- 自動互動依公開發言及五人狀態判斷是否發言。點名優先，允許沉默、向教師提問、同儕追問或反駁。每輪最多一次同儕接話。學生向老師提問後，老師可接續回應或改點名。未選中者不寫入個人記憶。
+- 學生依題目取用自己的合成生活經驗。公式使用依先備程度與已公開發言判斷。只問是否聽過密度、秤重觀察或接續互問時，限制提前解釋公式。檢查未明示條件、幕後文字與回答對象，最多重試一次。
+- 五人各有獨立狀態。密度概念與迷思信念為 0–3，五項參與／情緒狀態為 0–1。教師證據先暫存，學生用自己的話完成理解檢核後，對應項目才可變動一級。保留 `misconception_strength` 相容欄位。Guard、fallback、同儕發言及學生提問不得確認學習。
+- 教具與黑板將 `【黑板】` 文字與教師提問一併送出，圖片供師培生參考。下一步提示可邀請學生互問，教師事件記錄 `metadata.hint_id`。Web Speech API 優先使用繁中本機聽寫，線上辨識由使用者主動選擇。只送出教師確認的文字，專案不保存錄音。
+- 最近驗證為 Python 186/186、Node 14/14。B049 mock 角色評測 5/5，B050 mock 課堂 10/10，B051 mock 連續試教完成 12 輪。B046 使用 Ollama `qwen2.5:3b` 跑 12 輪，14 則學生發言中 7 則首次採用、4 則重試採用、3 則 Guard，無 fallback 或錯誤。人工覆核待完成。
 
 ## 已知限制與下一步順序
 
-1. 先完成 holdout v1 人工標註，並以 baseline／開發案例改善主動、迷思及害羞角色；不可拿 holdout v1 反覆調整。
-2. 修改後建立新的 holdout v2 驗證泛化，且人工判讀與 marker 硬性分數分開報告。
-3. RAG 為下一個主要階段，但開始建置前必須由使用者確認一份具授權、版本固定的密度教材。教材、教案、作業／解答與迷思案例須分層，避免學生 Agent 直接讀到教師解答。
-4. RAG 第一版只做密度單元的小型 Prompt-only 對照實驗，必須記錄檢索片段、來源、越界率、回答正確性、角色真實度及延遲。
-5. 個別角色真實度穩定後，才加入學生彼此附和、反駁、插話與受同學影響；目前同儕互動尚未完成。
-6. 專家評分統計及真人資料仍須依下方決策門檻取得使用者確認，不提前實作或宣稱完成。
+1. 優先覆核連續課堂的重複用詞、理由繞圈、提前揭露、接話偏題、參與公平性與記憶隔離。使用開發案例調整，保留各次生成與實際發言。
+2. 以新題建立 holdout v2，分開報告硬性規則與人工判讀。舊版 holdout v1 僅作歷史基準，詳見 `docs/evaluations/2026-11-10-density-holdout-v1.md`。不可用已見題調參後宣稱泛化改善。
+3. 教材 RAG 須先由使用者確認密度教材來源、授權與固定版本。教材、教案、作業／解答及迷思案例分層，避免學生直接讀到教師解答。第一版與 Prompt-only 對照，記錄檢索片段、來源、越界率、正確性、角色真實度及延遲。
+4. 專家評分統計及真人資料仍須依下方決策門檻取得使用者確認。
 
 ## 每次開始工作前
 
@@ -48,13 +44,17 @@
 ## 架構與邊界
 
 - `classroom_simulator/main.py`：HTTP API 與靜態頁面入口；不要放核心規則。
-- `classroom_simulator/service.py`：課堂流程與學生選擇規則。
+- `classroom_simulator/service.py`：課堂流程、點名、互動路由及整輪提交。
+- `classroom_simulator/dialogue.py`：五人發言意圖、選角與沉默決策。
+- `classroom_simulator/learning.py`、`engagement.py`：概念與迷思證據、參與及情緒狀態。
 - `classroom_simulator/llm.py`：模型供應者、Prompt 與角色一致性防護。
 - `classroom_simulator/db.py`：SQLite 持久化；資料表變更視為重大決策。
 - `classroom_simulator/roles.py`：固定學生角色的唯一來源。
 - `classroom_simulator/behavior.py`：受控行為規劃與輸出一致性 guard。
 - `classroom_simulator/evaluation.py`：可重複的角色行為評測。
 - `classroom_simulator/classroom_scenario.py`：完整課堂情境、逐輪硬性檢查與紀錄匯出。
+- `classroom_simulator/static/`：試教介面、提示、語音、教學指引與評測觀察台。
+- `tools/evaluate_continuous_lesson.py`：12 輪連續試教與開放討論開發案例。
 - `tests/`：不依賴 Ollama 或網路的自動測試。
 
 詳細呼叫關係見 `docs/ARCHITECTURE.md`。
@@ -62,15 +62,17 @@
 ## 必做驗證
 
 - 程式修改期間先跑受影響的定向測試；開發批次收尾或 commit 前執行一次完整測試：`.\.venv\Scripts\python.exe -m unittest discover -s tests -v`
+- 前端修改後執行 `node --test tests/*.js`。
 - API 或 UI 修改後，額外啟動 `.\run.ps1`，檢查 `/api/health` 與受影響流程。
 - Prompt 或角色規則修改後，額外執行：`.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider mock`
 - 跨輪狀態、選角、迷思或 fallback 修改後，額外執行：`.\.venv\Scripts\python.exe -m classroom_simulator.classroom_scenario --provider mock`
-- 若使用 Ollama 做人工/模型評測，必須記錄模型名稱、參數、執行次數與結果；不得用單次輸出宣稱有效。
+- 模型評測需記錄批次編號、程式與 Prompt 版本、模型、參數、次數與結果。分列首次採用、重試採用、Guard、fallback、mock 與錯誤，保留 `human_review`。硬性規則通過率不能代替真實度或原生成功率。
 
 ## 紀錄與 Git
 
 - 每個完成的開發批次都在 `docs/DEVELOPMENT_LOG.md` 新增日期、目的、變更、驗證結果及未解問題。
 - 會影響研究設計或後續相容性的選擇寫入 `docs/DECISIONS.md`。
+- 原始評測檔放在本機 `data/evaluations/`，每批使用獨立檔名。開發紀錄用 B 編號對應批次，保留程式產生的 `batch_id`。
 - 大修正通過測試後才 commit；commit 訊息說明成果，不寫模糊的「update」。
 - Push 前確認沒有 `.env`、資料庫、逐字稿、金鑰或個資被追蹤。
 - 不重寫或刪除使用者既有 Git 歷史。
@@ -90,5 +92,5 @@
 ## 安全與資料
 
 - 預設只使用合成資料；不要提交真實學生姓名、錄音、逐字稿或評分資料。
-- 密鑰僅由環境變數提供，禁止寫入原始碼與文件範例值。
+- 密鑰僅由環境變數或本機 `.env` 提供，禁止寫入原始碼與文件範例值。
 - `data/*.db` 必須維持在 `.gitignore`。

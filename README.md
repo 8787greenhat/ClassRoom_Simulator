@@ -1,95 +1,89 @@
-# ClassRoom Simulator 第一版
+# ClassRoom Simulator
 
-這是 proposal 的文字版最小可行產品。教師在瀏覽器輸入教學內容，Session Manager 每輪選擇一位學生回應，並把逐字稿、角色狀態與時間寫入 SQLite。
+國中自然科「密度」試教模擬器。師培生可以練習提問、點名、追問理由、回應學生疑問，以及引導同學討論。五位學生各有個性、概念掌握度、迷思、參與狀態和個人記憶。
 
-## 已完成
-
-- 五位預設學生角色：主動、一般、迷思、害羞、分心
-- 每位學生獨立的 personality、ability level、misconception、participation level 與 memory
-- 點名優先、參與次數平衡的發言選擇
-- 迷思強度 0 至 3；簡單稱讚不會讓迷思立即消失
-- 受控的投入、分心、離題、天馬行空與被拉回課程行為，逐筆記錄是否由 guard 修正
-- Ollama 本機模型串接；網頁可在每輪送出前切換已安裝模型
-- Ollama 未啟動時自動切換為可預測的模擬回應
-- SQLite 保存課堂、學生狀態及逐字稿
-- 單頁網頁介面與核心流程測試
-- 可重複的五角色一致性評測工具
-
-目前仍是「教師對單一學生」的輪替回應；學生彼此附和、反駁或插話尚未實作。
+| 學生 | 課堂表現 |
+| --- | --- |
+| 小安 | 主動追問，已有部分密度先備知識 |
+| 小明 | 跟著提示逐步理解，會說出卡住的地方 |
+| 小哲 | 容易把重量和密度混為一談，會堅持自己的理由 |
+| 小晴 | 害羞謹慎，可能以為切小後密度也會變小 |
+| 小宇 | 容易分心，點名和重述問題能幫他回到課堂 |
 
 ## 安裝
 
-需要 Python 3.10 以上。
+需要 Python 3.10 以上。從專案根目錄執行以下 PowerShell 指令。
 
 ```powershell
-cd F:\coding\ClassRoom_Simulator
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-若要使用本地模型，先安裝並啟動 Ollama，再下載模型：
+使用本機模型時，先安裝並啟動 Ollama，再下載預設模型。
 
 ```powershell
 ollama pull qwen2.5:3b
-ollama pull qwen2.5:7b
 ```
 
-未安裝 Ollama 也可以執行，畫面會顯示「模擬回應模式」。目前程式預設仍是 `qwen2.5:3b`；在本專案固定 baseline 的 50 次比較中，`qwen2.5:7b` 的硬性規則通過率較高，但平均延遲約為兩倍。模型選單只列出本機已安裝模型，逐字稿會保存每輪實際選擇。
+若要比較其他模型，可另執行 `ollama pull qwen2.5:7b`。用 `ollama list` 確認已安裝的模型。只想試用介面時，可在「回應模型」選擇 mock，使用固定模擬回應。
 
-## 執行
+## 啟動與試教
 
 ```powershell
 .\run.ps1
 ```
 
-開啟 <http://127.0.0.1:8000>。API 文件在 <http://127.0.0.1:8000/docs>。
+開啟 [試教課堂](http://127.0.0.1:8000/)。另有[教學指引](http://127.0.0.1:8000/guide)、[評測觀察台](http://127.0.0.1:8000/evaluations)、[服務狀態](http://127.0.0.1:8000/api/health)和 [API 文件](http://127.0.0.1:8000/docs)。
 
-## 測試
+1. 確認模型後點「建立新課堂」。網頁預設使用自動互動。可以每輪切換本機模型，也能點名或指定學生向老師、同學提問。
+2. 先問「大家有沒有拿過兩樣大小差不多，重量卻差很多的東西？」學生會依題目取用各自的虛構生活經驗。
+3. 點「教具與黑板」，選擇木塊和鐵塊、秤重結果、切半的橡皮擦或自由板書。點「加入草稿」後可以修改板書和提問。送出後學生讀取文字，教具圖供師培生參考。
+4. 點「下一步」查看依最近發言產生的提示。選一句放進草稿，確認後再送出。學生回答後可選「請學生互問」。若學生向老師提問，先回應或改點名。
+5. 點「結束課堂」查看發言次數與參與情況。「再練一次」會建立獨立課堂。
 
-核心測試不需要啟動 Ollama：
+### 語音輸入
+
+點「語音輸入」後，瀏覽器會先檢查繁體中文本機聽寫。若無法使用，可自行選擇「使用線上辨識」，音訊可能交由瀏覽器服務商處理。辨識文字會加入草稿，需由教師送出。專案不保存錄音。
+
+### 學生如何接話
+
+- 自動模式依公開發言及五人的參與狀態判斷誰要發言。全班可以保持沉默，學生也能提問或反駁。每輪最多一次同儕接話，接著交還老師。
+- 學生能否使用公式取決於先備程度與公開發言。只問是否聽過密度或觀察秤重時，系統會限制提前解釋公式。教師提供證據後，還要由學生用自己的話表達理解，才會更新對應的概念或迷思。
+- 網頁明確選用 Ollama 時，若生成失敗會保留草稿供重試。API 呼叫若省略 `provider`，會在模型失敗時自動改用 mock。
+- SQLite 預設寫入 `data/classroom.db`，保存課堂、逐字稿與角色狀態。教師事件會記錄所選提示，學生事件會記錄實際模型、生成嘗試與系統修正。
+
+## 測試與評測
+
+Python 與前端測試不需要模型或網路。執行前端測試需安裝支援 `node --test` 的 Node.js。
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+node --test tests/*.js
 ```
 
-執行固定角色情境評測：
+以下指令分別執行五角色固定題、10 輪完整課堂和 12 輪連續試教。每次使用新的輸出檔名，避免覆蓋原始紀錄。
 
 ```powershell
 .\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider mock
-.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider gemini --output data/evaluations/gemini-baseline.json
-.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --repeats 10
-.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --model qwen2.5:7b --repeats 10
-.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --repeats 10 --output docs/evaluations/results/ollama-density-current.json
-.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --suite holdout --repeats 10 --output docs/evaluations/results/ollama-density-holdout-current.json
+.\.venv\Scripts\python.exe -m classroom_simulator.classroom_scenario --provider mock
+.\.venv\Scripts\python.exe -m tools.evaluate_continuous_lesson --provider mock --output data/evaluations/lesson-mock.json
 ```
 
-執行 10 輪完整密度課堂並保存逐字稿：
+固定角色情境、連續試教與評測觀察台預設使用 Gemini 3.5 Flash-Lite。先在環境變數或本機 `.env` 設定 `GEMINI_API_KEY`。Gemini 評測會把合成題目與學生提示傳給 Google，消耗專案額度。網頁與命令列共用請求間隔，每次至少 20 秒，遇到 HTTP 429 至少等待 65 秒。重試及同儕接話也算請求。
 
 ```powershell
-.\.venv\Scripts\python.exe -m classroom_simulator.classroom_scenario --provider ollama --model qwen2.5:7b --output docs/evaluations/results/full-classroom-density-v1.json
+.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider gemini --suite baseline --output data/evaluations/gemini-baseline.json
+.\.venv\Scripts\python.exe -m classroom_simulator.evaluation --provider ollama --model qwen2.5:3b --repeats 10 --output data/evaluations/ollama-baseline.json
 ```
 
-評測觀察台與開發評測預設使用 Gemini 3.5 Flash-Lite。執行前在環境變數或專案 `.env` 設定 `GEMINI_API_KEY`，確認 Google AI Studio 的專案免費額度。網頁評測與同一專案目錄的命令列共用請求間隔。每次請求至少間隔 20 秒，遇到 HTTP 429 至少等 65 秒。重試與同儕接話也會使用額度。試教課堂的即時互動使用本機模型。
+評測觀察台與上述指定 `--output` 的範例會將結果存到本機 `data/evaluations/`。依 `batch_id`、Prompt 版本和模型設定核對批次，分開查看首次採用、重試採用、系統修正、fallback 與錯誤。硬性規則通過率不能代替 `human_review`。已使用的 holdout 僅供歷史對照。
 
-指定 `--output` 時會保存完整 UTF-8 JSON、模型設定、Prompt/評測版本、逐情境通過率及原始回應。mock 用來確認評測流程可重複，模型角色表現依實際來源分開檢查。
+## 目前進度
 
-完整測試層級、人工覆核欄位與結果判讀方式見 `docs/TESTING.md`。使用過的 holdout 不可再拿來調整 Prompt 後宣稱泛化改善。
+截至 2026-12-27，學生 Prompt 為 `density-v4.14.3`，互動 Prompt 為 `density-interaction-v3.4`，對話中樞為 `dialogue-v1.2`，評測器為 `2.1`。
 
-專案架構、路線圖與重大決策分別記錄在 `docs/ARCHITECTURE.md`、`docs/ROADMAP.md` 與 `docs/DECISIONS.md`。每次開發前先閱讀 `AGENTS.md`。
+- B044 重測秤重與互問，三則學生發言均首次採用。B045 重跑四輪開場對話，小安沒有提前說出公式。
+- B046 的 12 輪試教共 14 則學生發言，7 則首次採用、4 則重試採用、3 則系統修正。重複用詞與理由繞圈仍待改善，人工覆核尚未完成。
+- 生活經驗來自固定角色素材。教材 RAG 尚待確認來源、授權與版本。下一步是覆核連續課堂、驗證角色一致性及新題表現。
 
-## 第一輪測試腳本
-
-1. 建立新課堂。
-2. 輸入：「密度是什麼？有人可以說說看嗎？」
-3. 輸入：「小哲，物體越重，密度就一定越大嗎？」
-4. 輸入：「密度是質量除以體積，所以不能只看質量。你用一個例子再說一次，對不對？」
-5. 確認小哲的迷思強度只下降一級，而不是立刻清零。
-
-## 後續範圍
-
-- 重複執行 Ollama 角色評測並比較 Prompt 版本
-- 確認教材來源與授權後，將密度單元教材切片並加入 RAG
-- 讓學生在受控條件下回應同儕
-- 教學評價量尺、證據引用與報告頁面
-- Web Speech API 語音輸入
-
+[開發紀錄](docs/DEVELOPMENT_LOG.md) · [開發規範](AGENTS.md) · [研究背景](docs/PROJECT_CONTEXT.md) · [架構](docs/ARCHITECTURE.md) · [測試手冊](docs/TESTING.md) · [路線圖](docs/ROADMAP.md) · [設計決策](docs/DECISIONS.md)
