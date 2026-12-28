@@ -137,6 +137,14 @@ class ClassroomServiceTests(unittest.TestCase):
         third = self.service.send_teacher_message(sid, "大家想想，密度是什麼？", provider, interaction="auto")
         self.assertNotEqual(third["events"][-1]["speaker_id"], "typical")
 
+    def test_followup_with_request_for_evidence_keeps_the_speaker(self):
+        sid = self.service.create_session()["session"]["id"]
+        provider = InteractionProvider("藍盒比較輕。", "藍盒84克。")
+        self.service.send_teacher_message(sid, "小明，紅盒96克，藍盒84克，哪個比較輕？", provider, interaction="auto")
+        result = self.service.send_teacher_message(sid, "你怎麼知道的？請說一個秤上的數字。", provider, interaction="auto")
+        self.assertEqual(result["events"][-1]["speaker_id"], "typical")
+        self.assertEqual(result["events"][-1]["metadata"]["interaction"], "student_followup")
+
     def test_followup_after_peer_targets_peer_and_does_not_start_another_peer_chain(self):
         sid = self.service.create_session()["session"]["id"]
         provider = InteractionProvider("小晴，重的比較密嗎？", "我猜是。", "因為拿起來很沉。")
@@ -302,6 +310,63 @@ class ClassroomServiceTests(unittest.TestCase):
         memories = [student["state"]["memory"] for student in snapshot["students"]]
         self.assertTrue(all(memory == [] for memory in memories))
         self.assertTrue(all("density_ratio" in student["state"]["concept_mastery"] for student in snapshot["students"]))
+
+    def test_pause_and_address_apply_to_the_requested_speaker(self):
+        for text, expected in (
+            ("小安，先等一下。小晴，現在換你，木頭鋸掉一半，密度會不會變？", "reserved"),
+            ("小晴，等一下我再請你補充。小宇，你覺得她漏掉了哪一件事？", "distracted"),
+            ("小明，先想一下再回答，哪一塊比較重？", "typical"),
+            ("小明，等一下再量體積，現在先說哪一塊比較重？", "typical"),
+            ("小明，請你先想一想，再回答哪塊比較重。", "typical"),
+            ("小安，你剛才問鋸掉一半。小晴，你能幫他回答嗎？", "reserved"),
+            ("小明，先回答。小安，接著補充。", "typical"),
+            ("小晴，先回答，木頭切成兩半還是一樣密嗎？小安等一下再補充。", "reserved"),
+            ("小明，先等一下。小晴，哪個比較重？", "reserved"),
+            ("小安，先不要回答。小晴，剛才那塊鐵比較重嗎？", "reserved"),
+            ("小安，你剛才問小宇，現在小明，你能回答嗎？", "typical"),
+            ("小明，先回答。小安，接著問小宇。", "typical"),
+            ("小明，你剛剛說木頭比較重。小晴，哪一塊密度比較大？", "reserved"),
+            ("小安，這輪你先說，其他人暫時不要回答。", "active"),
+            ("小安，你剛才問小宇什麼？", "active"),
+            ("小明，我剛才問小宇的問題，你同意他的答案嗎？", "typical"),
+        ):
+            with self.subTest(text=text):
+                sid = self.service.create_session()["session"]["id"]
+                result = self.service.send_teacher_message(
+                    sid, text, InteractionProvider("我猜是木頭。"), interaction="auto"
+                )
+                self.assertEqual(result["events"][-1]["speaker_id"], expected)
+                self.assertEqual(result["events"][-1]["metadata"]["dialogue"]["candidates"][expected]["intent"], "silent")
+                self.assertEqual(result["events"][0]["metadata"]["dialogue"]["candidates"][expected]["intent"], "answer")
+
+    def test_peer_transfer_overrides_pending_teacher_reply(self):
+        sid = self.service.create_session()["session"]["id"]
+        self.service.send_teacher_message(sid, "小宇，你覺得呢？", InteractionProvider("我猜木頭。"))
+        self.service.send_teacher_message(
+            sid, "小安，你想問什麼？", InteractionProvider("老師，這樣對嗎？"), interaction="auto"
+        )
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("小宇，你怎麼知道是木頭？", "curious"), ("我拿過啊。", "neutral"),
+        ]) as chat:
+            result = self.service.send_teacher_message(
+                sid, "小安，請你直接問小宇一個問題。", OllamaProvider(), interaction="auto"
+            )
+        question, answer = result["events"][-2:]
+        self.assertEqual((question["speaker_id"], answer["speaker_id"]), ("active", "distracted"))
+        self.assertEqual(question["metadata"]["target_id"], "distracted")
+        self.assertEqual(answer["metadata"]["interaction"], "peer_reply")
+        self.assertIn("我猜木頭", str(chat.call_args_list[0].args[0]))
+
+    def test_ambiguous_peer_reference_asks_the_teacher_to_clarify(self):
+        sid = self.service.create_session()["session"]["id"]
+        result = self.service.send_teacher_message(
+            sid, "小安，剛剛小明跟小宇都發言了，你想問他哪一點？", interaction="auto"
+        )
+        answer = result["events"][-1]
+        self.assertEqual(answer["speaker_id"], "active")
+        self.assertEqual(answer["metadata"]["interaction"], "ask_teacher")
+        self.assertIn("哪一位同學", answer["content"])
+        self.assertEqual(len(result["events"]), 2)
 
     def test_teacher_can_target_a_named_student(self):
         snapshot = self.service.create_session()

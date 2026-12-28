@@ -85,8 +85,9 @@ def is_followup_question(message: str) -> bool:
     """Short probes referring back to the previous speaker, without introducing a new task."""
     return bool(re.fullmatch(
         r"(?:那|所以|嗯|好|喔|欸|啊|[，, ]|你|剛才|剛剛|是|又)*"
-        r"(?:為什麼|怎麼知道|怎麼判斷|怎麼想|怎麼看出來|怎麼算|哪裡不懂|卡在哪(?:一步|裡)?|可以再說清楚一點)"
-        r"(?:的|呢|嗎|啊|呀|[？?。!！ ]|再說一次)*",
+        r"(?:為什麼|怎麼知道|怎麼判斷|怎麼想|怎麼看出來|怎麼算|哪裡不懂|卡在哪(?:一步|裡)?|可以再說清楚一點|(?:是)?根據(?:哪一個|哪個|什麼)(?:條件|線索|理由|資料)?|為什麼這樣想|你是怎麼想的)"
+        r"(?:的|呢|嗎|啊|呀|[？?。!！ ]|再說一次)*"
+        r"(?:請(?:你)?(?:說|講|舉|指出)(?:出)?(?:一個|一下)?(?:秤上的)?(?:數字|讀數|理由|例子|依據|證據)[。？?！!]?)?",
         message.strip(),
     ))
 
@@ -156,43 +157,174 @@ def _same_mass(text: str) -> bool:
     return bool(re.search(r"質量相同|質量一樣|同質量|一樣重|都重|都是[0-9一二兩三四五六七八九十百.]+(?:公克|克)", text))
 
 
+_OBJECT = r"(?:[紅藍綠黃白黑紫橘灰粉](?:色)?(?:的)?(?:盒子?|球|方塊|積木|瓶子?|杯子?|袋子?)|木頭|木塊|鐵塊|鐵|甲|乙|丙|丁|[ABCD]|[一二三四1234]號(?:盒|球|瓶)?)"
+
+
+def _object_key(name: str) -> str:
+    return name[0] if name.startswith(("木", "鐵")) else re.sub(r"色|的|子$", "", name)
+
+
+_GRAM_AMOUNT = r"(\d+(?:\.\d+)?|[零一二兩三四五六七八九十百]+)\s*(?:公克|克|g)(?!\s*[/／每])"
+
+
+def _gram_value(number: str) -> float | None:
+    if re.fullmatch(r"\d+(?:\.\d+)?", number):
+        return float(number)
+    if not re.fullmatch(r"(?:[一二兩三四五六七八九]?百)?(?:[一二兩三四五六七八九]?十)?[零一二兩三四五六七八九]?", number):
+        return None
+    digits = "零一二三四五六七八九"
+    hundreds, _, rest = number.replace("兩", "二").rpartition("百")
+    tens, sep, ones = rest.rpartition("十")
+    return (
+        (digits.index(hundreds or "一") * 100 if "百" in number else 0)
+        + (digits.index(tens or "一") * 10 if sep else 0)
+        + digits.index(ones or "零")
+    )
+
+
 def _mass_readings(text: str) -> dict[str, float]:
     """Read named measurements, keeping unsupported numbers out of the comparison."""
     readings = {}
-    digits = "零一二三四五六七八九"
+    text = re.sub(
+        rf"({_OBJECT})(?:原本|本來|從|不是|原來是)[^，。！？,]{{0,12}}(?:更正為|改成|改為|改到|改|變成|，是|,是|，應該是|，其實是|，正確是|，現在改成|，現在是|，現在改為)",
+        r"\1", text,
+    )
     for name, number in re.findall(
-        r"(木頭|木塊|鐵塊|鐵|甲|乙|[AB])(?:重|的質量|是|有|為|\s)*([0-9.]+|[零一二兩三四五六七八九十百]+)(?:公克|克|g)",
+        rf"({_OBJECT})(?:重|的質量|質量|重量|讀數|應該是|應為|正確是|是|有|為|改成|改為|更正為|還是|[:：=＝]|\s)*{_GRAM_AMOUNT}",
         text,
     ):
-        key = name[0]
-        if re.fullmatch(r"\d+(?:\.\d+)?", number):
-            readings[key] = float(number)
-        elif re.fullmatch(r"(?:[一二兩三四五六七八九]?百)?(?:[一二兩三四五六七八九]?十)?[零一二兩三四五六七八九]?", number):
-            hundreds, _, rest = number.replace("兩", "二").rpartition("百")
-            tens, sep, ones = rest.rpartition("十")
-            readings[key] = (digits.index(hundreds or "一") * 100 if "百" in number else 0) + (
-                digits.index(tens or "一") * 10 if sep else 0
-            ) + digits.index(ones or "零")
+        value = _gram_value(number)
+        if value is not None:
+            readings[_object_key(name)] = value
     return readings
+
+
+def current_mass_readings(teacher_message: str, public_history: tuple[str, ...]) -> dict[str, float]:
+    """Only teacher readings count. A new pair replaces the old pair, a correction updates one."""
+    readings = {}
+    teachers = [line.split("教師：", 1)[1] for line in public_history if re.match(r"第\d+輪 教師：", line)]
+    for text in (*teachers, teacher_message):
+        latest = _mass_readings(text)
+        if re.search(r"更正|改成|改為|不是|改了|看錯", text):
+            for name in re.findall(_OBJECT, text):
+                key = _object_key(name)
+                if key not in latest and not re.search(rf"{name}(?:沒改|不變|照舊|維持|還是原本)", text):
+                    readings.pop(key, None)
+        if len(latest) >= 2 or re.search(r"換了|換一組|換一對|另一組|新的兩|換成|重新拿|換個例子", text):
+            readings.clear()
+        if latest and readings and not set(latest).issubset(readings):
+            readings.clear()
+        readings.update(latest)
+    return readings
+
+
+def _reading_direction(question: str) -> str | None:
+    """Find the last comparison, even if a format instruction or a follow-up comes after it."""
+    for clause in reversed(re.split(r"[，,。！!？?；;\n]", question)):
+        match = re.search(r"(?:哪(?:一)?(?:個|塊|樣|件|邊|顆|盒)?|誰).*?(?:比較|較|更|最)(重|輕|大|小)", clause)
+        if not match:
+            continue
+        direction = match.group(1)
+        if direction in "大小":
+            if re.search(r"體積|空間|密度|大小", clause):
+                return None
+            if not re.search(r"讀數|數字|秤|質量|重量", question):
+                return None
+        return direction
+    return None
+
+
+def _wrong_reading(question: str, response: str, readings: dict[str, float]) -> bool:
+    """Compare a bare choice against the actual question, not a quoted earlier claim."""
+    if re.search(r"以為|原本|一開始|剛才|剛剛", response):
+        response = re.split(r"但|可是|不過|後來|現在|其實|原來|才發現", response)[-1]
+    if len(readings) == 2:
+        difference = round(max(readings.values()) - min(readings.values()), 10)
+        comparison = rf"({_OBJECT})\s*比\s*({_OBJECT})\s*(重|輕|多|少)\s*(?:了|約|大概|\s)*{_GRAM_AMOUNT}"
+        for first, second, relation, number in re.findall(comparison, response):
+            left, right = _object_key(first), _object_key(second)
+            if left in readings and right in readings:
+                delta = readings[left] - readings[right]
+                if _gram_value(number) != round(delta if relation in "重多" else -delta, 10):
+                    return True
+        response = re.sub(comparison, "", response)
+        for number in re.findall(rf"(?:相差|差|多|少)(?:了|是|有|約|大概|整整|\s)*{_GRAM_AMOUNT}", response):
+            if _gram_value(number) != difference:
+                return True
+    if any(name in readings and readings[name] != value for name, value in _mass_readings(response).items()):
+        return True
+    amount = re.fullmatch(rf"(?:是|我猜|應該是|大概|差不多|有|\s)*{_GRAM_AMOUNT}[。！!吧啊呢\s]*", response)
+    if amount:
+        asked = re.search(rf"({_OBJECT})(?:的)?(?:重量|質量|讀數)?(?:有|是|重|到底)?(?:多重|幾(?:公)?克|多少(?:公)?克|多少)", question)
+        if len(readings) == 2 and re.search(r"相差|差(?:了|多少|幾)|(?:重|輕|多|少)(?:了|多少|幾)", question):
+            return _gram_value(amount.group(1)) != difference
+        if asked and _object_key(asked.group(1)) in readings:
+            return _gram_value(amount.group(1)) != readings[_object_key(asked.group(1))]
+    if len(readings) != 2:
+        return False
+    direction = _reading_direction(question)
+    choice = re.fullmatch(rf"(?:我(?:猜|選|會選|想|覺得)|應該|可能|是|就|那個|\s)*({_OBJECT})(?:吧|啊|啦|呢|喔|的|那個|[。！!\s])*", response)
+    if choice and direction:
+        key = _object_key(choice.group(1))
+        if key in readings:
+            expected = max if direction in "重大" else min
+            return len(set(readings.values())) == 1 or readings[key] != expected(readings.values())
+    for name, relation in re.findall(
+        rf"({_OBJECT})(?:的)?(?:讀數|數字|重量|質量)?(?:是|應該|好像|才|就|會|可能|比較|較|更|最|很|還|看起來|有|比{_OBJECT}|\s)*(重|輕|大|小)(?!\s*[\d零一二兩三四五六七八九十百])",
+        response,
+    ):
+        key = _object_key(name)
+        if relation in "大小" and not re.search(r"讀數|數字|重量|質量|克|秤", response):
+            continue
+        expected = max if relation in "重大" else min
+        if key in readings and (readings[key] != expected(readings.values()) or len(set(readings.values())) == 1):
+            return True
+    return False
+
+
+def _misquoted_measurements(question: str, response: str) -> bool:
+    """Check repeated values in a two-trial comparison without assigning invented labels."""
+    if not re.search(r"第一次|第一組", question) or not re.search(r"第二次|第二組", question):
+        return False
+    given = {_gram_value(n) for n in re.findall(_GRAM_AMOUNT, question)}
+    given.discard(None)
+    if len(given) < 2:
+        return False
+    differences = {abs(a - b) for a in given for b in given}
+    for match in re.finditer(_GRAM_AMOUNT, response):
+        value = _gram_value(match.group(1))
+        if value is None or value in given:
+            continue
+        prefix = response[max(0, match.start() - 6):match.start()]
+        if value in differences and re.search(r"(?:相差|差|多|少)(?:了|是|有|約|大概|整整|\s)*$", prefix):
+            continue
+        return True
+    return False
 
 
 def teacher_alignment_failures(
     teacher_message: str,
     teacher_move: str,
     response: str,
+    *,
+    public_history: tuple[str, ...] = (),
 ) -> list[str]:
     """Find unsupported comparison conditions introduced by a student response."""
     failures: list[str] = []
-    readings = _mass_readings(teacher_message)
+    readings = current_mass_readings(teacher_message, public_history)
     if len(readings) == 2:
         if "看到什麼" in teacher_message and not re.search(r"克|重|輕|一樣大|一樣的體積|同體積|體積相同|大小一樣|看不出|沒看懂", response):
             failures.append("missed_observation")
-        for name, direction in re.findall(r"(木|鐵|甲|乙|[AB])[^，。！？]{0,9}?(?:比較|較|更)(重|輕)", response):
-            if name in readings and readings[name] != (max if direction == "重" else min)(readings.values()):
-                failures.append("reversed_mass_readings")
-                break
-    same_mass_in_question = _same_mass(teacher_message)
-    if same_mass_in_question and "立方" in teacher_message and any(
+    if _wrong_reading(teacher_message, response, readings) or _misquoted_measurements(teacher_message, response):
+        failures.append("reversed_mass_readings")
+    same_mass_in_question = _same_mass(teacher_message) or (len(readings) == 2 and len(set(readings.values())) == 1)
+    if re.search(r"第一次|第一組", teacher_message) and re.search(r"第二次|第二組", teacher_message):
+        observations = [_gram_value(n) for n in re.findall(_GRAM_AMOUNT, teacher_message)]
+        same_mass_in_question |= len(observations) == 4 and (
+            observations[0] == observations[1] or observations[2] == observations[3]
+        )
+    boxes = any("盒" in key for key in readings)
+    if same_mass_in_question and ("立方" in teacher_message or boxes) and any(
         material in response and material not in teacher_message for material in ("木", "鐵")
     ):
         failures.append("unintroduced_material")
@@ -268,11 +400,13 @@ def enforce_behavior_consistency(
         "imaginative": ("如果", "假如", "想像", "星球", "縮小", "變成"),
         "redirected": DENSITY_TERMS,
         "silent": ("……", "..."),
-        "hesitant": ("不知道", "不確定", "不太確定", "不敢", "還沒想清楚"),
+        "hesitant": ("不知道", "不確定", "不太確定", "不敢", "還沒想清楚", "我會選", "我猜", "好像", "可能", "應該", "吧", "我覺得", "我想"),
     }
     expected_markers = markers.get(behavior_type)
     if behavior_type == "redirected" and classify_teacher_move(teacher_message) == "weight_comparison":
         expected_markers = ("重", "輕", "拿起來", "不知道", "不確定")
+    if behavior_type == "redirected" and re.search(r"像|例如|比如|舉例", response) and re.search(r"例子|想一個|舉個", teacher_message):
+        return response, emotion, False
     if not expected_markers or any(marker in response for marker in expected_markers):
         return response, emotion, False
 

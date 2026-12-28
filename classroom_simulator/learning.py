@@ -133,10 +133,8 @@ def classify_teacher_evidence(message: str) -> dict:
         for term in ("除以", "比值", "同時看", "同時考慮", "還要看", "不能只看")
     )
     material = any(term in message for term in ("同一材料", "同種材料", "同一種材料"))
-    cutting = any(term in message for term in ("切割", "切成", "切小", "小塊"))
-    invariant = "密度" in message and any(
-        term in message for term in ("密度不變", "密度一樣", "密度相同", "不會改變")
-    )
+    cutting = any(term in message for term in ("切割", "切成", "切小", "小塊", "切半", "切開", "鋸掉一半"))
+    invariant = bool(re.search(r"密度(?:仍|還是|都|也|就)?(?:不變|一樣|相同|不會改變|沒變|沒有變)", message))
     unit = any(term in message for term in ("g/cm", "kg/m", "克每立方", "公斤每立方", "單位換算"))
     has_check = any(
         term in message
@@ -144,12 +142,12 @@ def classify_teacher_evidence(message: str) -> dict:
     )
 
     concepts: list[str] = []
-    if mass and volume and ratio_relation:
+    if mass and volume and ratio_relation and not re.search(r"不是質量除以體積|不能用質量除以體積", message):
         concepts.extend(("mass", "volume", "density_ratio"))
     else:
-        if any(term in message for term in ("質量是", "質量表示", "重量不是質量")):
+        if any(term in message for term in ("質量是", "質量表示", "重量不是質量")) or re.search(r"(?:質量|重量).{0,5}(?:少一半|變輕|變重|減半|剩一半)", message):
             concepts.append("mass")
-        if any(term in message for term in ("體積是", "體積表示", "占多少空間")):
+        if any(term in message for term in ("體積是", "體積表示", "占多少空間")) or re.search(r"體積.{0,5}(?:少一半|減半|剩一半|變小|變大)", message):
             concepts.append("volume")
     if material and cutting and invariant:
         concepts.append("material_invariance")
@@ -168,6 +166,10 @@ def classify_teacher_evidence(message: str) -> dict:
 
     return {
         "evidence_concepts": list(dict.fromkeys(concepts)),
+        "decreased": [
+            key for key, term in (("mass", "質量|重量"), ("volume", "體積"))
+            if re.search(rf"(?:{term})(?:和體積)?(?:也|都|各|會|就|變得)?(?:少|減|變輕|變小|剩一半)", message)
+        ],
         "targeted_beliefs": targeted_beliefs,
         "understanding_check": has_check,
     }
@@ -187,6 +189,7 @@ def stage_teacher_evidence(
     return {
         **evidence,
         "student_demonstration": {
+            "evidence_phrases": {},
             "demonstrated_concepts": [],
             "demonstrated_beliefs": [],
         },
@@ -199,54 +202,74 @@ def stage_teacher_evidence(
     }
 
 
+def _assertions(response: str) -> list[str]:
+    """Keep affirmative clauses, including a tentative answer after a hesitation."""
+    statements = []
+    for sentence in re.findall(r"[^。！!；;\n？?]+[？?]?", response):
+        if re.search(r"[？?]$|對嗎$|是嗎$|嗎$", sentence):
+            continue
+        for clause in re.split(r"[，,…]|但是|可是|不過|但|然而", sentence):
+            clause = clause.strip()
+            if not clause or re.search(
+                r"是不是|會不會|有沒有|怎麼|為什麼|哪個|不懂|不理解|不會(?:用|算|看|做|比較|除|變[大小])|還不會|"
+                r"不知道|沒聽懂|搞不清|不明白|不確定|不清楚|忘了|不記得|不太理解|不太懂|"
+                r"沒有(?:變[大小]|少|增加)|不(?:是|會|能|一定)(?:變[大小]|少|減|增加)|沒變[大小]", clause
+            ):
+                continue
+            statements.append(clause)
+    return statements
+
+
 def classify_student_demonstration(response: str, evidence: dict) -> dict:
-    mass = any(term in response for term in ("質量", "重量", "重不重"))
-    volume = any(term in response for term in ("體積", "占多少空間", "大小"))
-    ratio_relation = any(
-        term in response
-        for term in ("除以", "比值", "同時看", "同時考慮", "還要看", "不能只看", "不只看")
-    )
-    material = any(term in response for term in ("同一材料", "同種材料", "同一種材料"))
-    cutting = any(term in response for term in ("切割", "切成", "切小", "小塊"))
-    invariant = "密度" in response and any(
-        term in response for term in ("不變", "一樣", "相同", "不會改變")
-    )
-    invariant = invariant and not any(
-        term in response for term in ("不一樣", "不相同", "會改變", "變小", "變大")
-    )
-    unit = any(term in response for term in ("g/cm", "kg/m", "克每立方", "公斤每立方", "單位"))
+    """Only credit relationships the student expressed in the teacher's scope."""
+    statements = _assertions(response)
+    if re.search(r"^(?:我)?(?:還)?不(?:懂|會|知道|理解)[，,]\s*(?:質量|重量|體積|密度).{0,10}(?:除以|比值|比率|比例)", response):
+        statements = []
+    phrases = {}
+    for clause in statements:
+        if re.search(r"不會變輕|不會變重|不會少|沒有減少|不會減少|不會剩|沒少", clause):
+            continue
+        if "變輕" in clause or "變重" in clause or re.search(r"(?:質量|重量|重不重|拿起來|秤起來).{0,8}(?:少|減|輕|重|變小|變大|剩|一半|相同|一樣|增加|幾克|多少克|公克|克|多少物質|物質的量)", clause):
+            phrases["mass"] = clause
+        if re.search(r"(?:體積|空間|大小).{0,8}(?:少|減|變小|變大|剩|一半|相同|一樣|增加|立方|占|佔)|(?:占|佔)(?:了)?多少空間", clause):
+            phrases["volume"] = clause
+        if re.search(r"(?:質量|重量).{0,5}(?:除以?|÷|[/／]).{0,3}體積|(?:質量|重量).{0,5}體積(?:的)?(?:比值|比率|比例)|每(?:一|個|單位)?(?:立方公分|體積).{0,5}(?:幾克|質量|重量)", clause):
+            if not re.search(r"不是|不能|不可以|不用|不對|不等於|錯|不要", clause):
+                phrases["density_ratio"] = clause
+        if re.search(r"(?:g/cm[³3]|kg/m[³3]|克每立方|公斤每立方).{0,12}(?:等於|=|＝|換成|換算成)", clause):
+            phrases["unit_conversion"] = clause
 
-    demonstrated: list[str] = []
-    for concept in evidence.get("evidence_concepts", []):
-        success = {
-            "mass": mass,
-            "volume": volume,
-            "density_ratio": mass and volume and ratio_relation,
-            "material_invariance": material and cutting and invariant,
-            "unit_conversion": unit,
-        }.get(concept, False)
-        if success:
-            demonstrated.append(concept)
+    stated = "，".join(statements)
+    if re.search(r"(?:同時看|同時考慮|一起看|還要看|不能只看|不只看)", stated) and re.search(r"質量|重量", stated) and "體積" in stated:
+        if not re.search(r"不用看|不必看|不需要看|不看體積", stated):
+            phrases.setdefault("density_ratio", stated)
+    if "density_ratio" in phrases and re.search(r"質量|重量", phrases["density_ratio"]) and "體積" in phrases["density_ratio"]:
+        for concept in ("mass", "volume"):
+            phrases.setdefault(concept, phrases["density_ratio"])
+    if re.search(r"密度(?:還是|仍然|仍|都|也|就|會)?(?:一樣|相同|不變|不會變|沒變|沒有變)|還是(?:一樣|那麼)密", stated):
+        if re.search(r"切|鋸|小塊|兩半|一半", stated) and not re.search(r"密度(?:會|也|就)?(?:變大|變小|不一樣|不同|會變)|不會一樣", stated):
+            phrases["material_invariance"] = stated
 
-    beliefs: list[str] = []
-    retains_weight_belief = any(
-        term in response
-        for term in ("還是覺得", "比較重就比較密", "重的比較密", "不太相信", "不相信")
+    for concept in ("mass", "volume"):
+        if concept in phrases and concept in evidence.get("decreased", ()) and re.search(
+            r"變大|增加|變重|一樣重|不變|沒變|沒有變|相同", phrases[concept]
+        ):
+            del phrases[concept]
+    demonstrated = [key for key in evidence.get("evidence_concepts", []) if key in phrases]
+    beliefs = []
+    targets = evidence.get("targeted_beliefs", [])
+    retains_weight_belief = re.search(
+        r"不太相信|不相信|(?:越重|比較重|重的東西|重的|重量大)(?:的東西)?(?:就|一定|也|會|越|比較|更|應該|是|都|還是)*(?:越密|比較密|密度(?:就|一定|也|會|越|比較|更|應該|是|都|還是)*大)",
+        response,
     )
-    if (
-        "heavier_means_denser" in evidence.get("targeted_beliefs", [])
-        and "density_ratio" in demonstrated
-        and not retains_weight_belief
-    ):
+    if "heavier_means_denser" in targets and "density_ratio" in demonstrated and not retains_weight_belief:
         beliefs.append("heavier_means_denser")
-    if (
-        "smaller_piece_less_dense" in evidence.get("targeted_beliefs", [])
-        and "material_invariance" in demonstrated
-    ):
+    if "smaller_piece_less_dense" in targets and "material_invariance" in demonstrated:
         beliefs.append("smaller_piece_less_dense")
     return {
         "demonstrated_concepts": demonstrated,
         "demonstrated_beliefs": beliefs,
+        "evidence_phrases": {key: phrases[key] for key in demonstrated},
     }
 
 
@@ -262,6 +285,7 @@ def confirm_learning_from_response(
     ensure_concept_state(profile, state)
     evidence = {
         "evidence_concepts": list(staged_evidence.get("evidence_concepts", [])),
+        "decreased": list(staged_evidence.get("decreased", [])),
         "targeted_beliefs": list(staged_evidence.get("targeted_beliefs", [])),
         "understanding_check": bool(staged_evidence.get("understanding_check")),
     }

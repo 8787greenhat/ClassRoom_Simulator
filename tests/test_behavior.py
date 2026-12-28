@@ -17,6 +17,58 @@ class BehaviorPlanningTests(unittest.TestCase):
     def setUp(self):
         self.profile = PROFILES_BY_ID["distracted"]
 
+    def test_reading_checks_follow_corrections_and_new_objects(self):
+        equal = teacher_alignment_failures("甲是四十克的木塊，乙是四十克的鐵塊。", "generic", "一樣重。")
+        self.assertNotIn("adds_unstated_same_mass_condition", equal)
+        history = ("第1輪 教師：紅盒36克，藍盒84克。", "第2輪 教師：紅盒改成96克。")
+        for answer in ("紅盒比較輕。", "紅盒讀數比較小，藍盒讀數比較大。", "紅盒36克。"):
+            failures = teacher_alignment_failures("哪個比較輕？", "weight_comparison", answer, public_history=history)
+            self.assertIn("reversed_mass_readings", failures)
+        for answer in ("藍盒比較輕。", "紅盒比較重，所以密度也比較大。", "紅盒重96克，藍盒重84克。", "我以為紅盒比較輕，現在知道紅盒比較重了。"):
+            failures = teacher_alignment_failures("哪個比較輕？", "weight_comparison", answer, public_history=history)
+            self.assertNotIn("reversed_mass_readings", failures)
+        for correction in ("紅盒應該是96克。", "紅盒原本是36克，現在改成96克。", "紅盒從36克更正為96克。", "紅盒不是36克，是96克。", "【黑板】更正，紅盒從36克改成96克，藍盒沒改。"):
+            failures = teacher_alignment_failures(correction, "generic", "紅盒比較輕。", public_history=history[:1])
+            self.assertIn("reversed_mass_readings", failures)
+        failures = teacher_alignment_failures("換一組，紅盒36克。", "generic", "紅盒比較輕。", public_history=history)
+        self.assertNotIn("reversed_mass_readings", failures)
+
+    def test_bare_choice_and_number_recall_use_the_question_scope(self):
+        history = ("第12輪 教師：紅盒96克，藍盒84克。",)
+        question = "小宇，剛剛你說紅盒讀數比較小。你看一下我重寫的數字，哪個比較小？"
+        for answer in ("紅盒", "我選紅盒。", "紅盒讀數比較小。"):
+            self.assertIn("reversed_mass_readings", teacher_alignment_failures(
+                question, "generic", answer, public_history=history
+            ))
+        for question, answer in (("哪個比較輕？", "藍盒"), ("哪個讀數比較大？", "紅盒"),
+                                 ("哪一個體積比較小？", "紅盒"), ("你剛才更正的是哪個盒子？", "紅盒")):
+            self.assertNotIn("reversed_mass_readings", teacher_alignment_failures(
+                question, "generic", answer, public_history=history
+            ))
+        for question in ("哪個質量比較小？", "哪個比較輕？只說盒子的名字。", "哪個比較輕？只說盒子的名字。\n你怎麼知道的？"):
+            self.assertIn("reversed_mass_readings", teacher_alignment_failures(
+                question, "generic", "紅盒", public_history=history
+            ))
+        self.assertIn("reversed_mass_readings", teacher_alignment_failures("甲六克、乙八克，甲有多重？", "generic", "六十克"))
+        self.assertEqual(teacher_alignment_failures("甲六克、乙八克，甲有多重？", "generic", "6克"), [])
+        trials = "第一次是四十克跟四十克，第二次是六克跟七十八克。哪一次是同樣重？"
+        self.assertIn("reversed_mass_readings", teacher_alignment_failures(
+            trials, "generic", "第一次是四十克跟四十克，第二次是六十克和七十八克。"
+        ))
+        self.assertEqual(teacher_alignment_failures(trials, "generic", "第一組都是40克，第二組是6克和78克。"), [])
+        self.assertEqual(teacher_alignment_failures(trials, "generic", "第一次一樣重，第二次相差七十二克。"), [])
+        self.assertIn("reversed_mass_readings", teacher_alignment_failures(trials, "generic", "第二次是72克和78克。"))
+
+    def test_difference_is_not_a_single_object_reading(self):
+        question = "木塊6克，鐵塊78克。兩個相差幾克？"
+        for answer in ("鐵塊比木塊重72克", "木塊比鐵塊輕七十二克", "差72克", "72克"):
+            self.assertNotIn("reversed_mass_readings", teacher_alignment_failures(question, "generic", answer))
+        self.assertNotIn("reversed_mass_readings", teacher_alignment_failures(
+            "甲0.1克，乙0.3克。相差幾克？", "generic", "乙比甲重0.2克"
+        ))
+        for answer in ("鐵塊比木塊輕72克", "差六十克", "60克", "鐵塊重72克"):
+            self.assertIn("reversed_mass_readings", teacher_alignment_failures(question, "generic", answer))
+
     def test_generic_recall_prompt_means_student_missed_the_question(self):
         state = StudentState(role_id=self.profile.id)
         behavior = plan_student_behavior(

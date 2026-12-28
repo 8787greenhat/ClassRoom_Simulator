@@ -198,6 +198,7 @@ h2 { font-size: 22px; line-height: 1.5; }
 }
 .classroom:has(.welcome) #turn-status { text-align: center; padding-bottom: 12px; }
 #turn-status, .foot { font-size: 13px; color: var(--muted); }
+#gemini-notice { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
 #turn-status.error { color: #a73520; }
 .draft { border: 1px solid #bfceca; border-radius: 14px; padding: 6px 10px 10px; }
 .draft:focus-within { border-color: var(--green); }

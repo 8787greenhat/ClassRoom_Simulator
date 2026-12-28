@@ -84,7 +84,7 @@ class CreateSessionRequest(BaseModel):
 class TeacherMessageRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     model: str | None = Field(default=None, min_length=1, max_length=100)
-    provider: Literal["ollama", "mock"] | None = None
+    provider: Literal["ollama", "mock", "gemini"] | None = None
     interaction: Literal["standard", "auto", "ask_teacher", "ask_peer"] = "standard"
     hint_id: Literal["opening", "clarify", "evidence", "counterexample", "peer", "wait", "redirect", "explain", "check"] | None = None
 
@@ -140,7 +140,13 @@ def models() -> dict:
         installed = ollama.installed_models()
     except RuntimeError:
         installed = []
+    try:
+        GeminiProvider()
+        gemini_configured = True
+    except (ValueError, OSError):
+        gemini_configured = False
     return {
+        "gemini": {"model": GeminiProvider.default_model, "configured": gemini_configured},
         "ollama_available": bool(installed),
         "default": ollama.model,
         "models": installed,
@@ -302,6 +308,13 @@ def send_message(session_id: str, payload: TeacherMessageRequest) -> dict:
             if payload.model:
                 raise ValueError("mock 模擬模式不能指定 Ollama 模型")
             selected_provider = MockProvider()
+        elif payload.provider == "gemini":
+            if payload.model not in (None, GeminiProvider.default_model):
+                raise ValueError("試教僅支援 Gemini 3.5 Flash-Lite")
+            try:
+                selected_provider = GeminiProvider()
+            except (ValueError, OSError) as exc:
+                raise HTTPException(status_code=503, detail="請在伺服器設定 GEMINI_API_KEY 後重試。") from exc
         elif payload.model:
             try:
                 installed_names = {item["name"] for item in ollama.installed_models()}
@@ -333,6 +346,11 @@ def send_message(session_id: str, payload: TeacherMessageRequest) -> dict:
     except SessionClosedError as exc:
         raise HTTPException(status_code=409, detail="課堂已結束") from exc
     except RuntimeError as exc:
+        if payload.provider == "gemini":
+            detail = "Gemini 生成失敗，請確認連線或 API 設定後重試。"
+            if "HTTP 429" in str(exc):
+                detail = "Gemini 已達請求限制，請至少等 65 秒再試。"
+            raise HTTPException(status_code=503, detail=detail) from exc
         if payload.provider != "ollama":
             raise
         raise HTTPException(status_code=503, detail="Ollama 生成失敗，請確認模型或連線後重試。") from exc

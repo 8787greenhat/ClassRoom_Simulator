@@ -19,6 +19,7 @@ from .behavior import (
     BEHAVIOR_INSTRUCTIONS,
     build_behavior_plan,
     contextual_fallback_response,
+    current_mass_readings,
     enforce_behavior_consistency,
     plan_student_behavior,
     redirected_response,
@@ -67,8 +68,8 @@ def _knowledge_instruction(state: StudentState, message: str) -> str:
         return f"課堂上曾有人說過「{state.public_formula}」。這是聽到的說法，依你的程度判斷是否相信或追問。"
     return "先備知識有限，尚未學過密度的算法。"
 
-DENSITY_PROMPT_VERSION = "density-v4.15.1"
-INTERACTION_PROMPT_VERSION = "density-interaction-v3.6.1"
+DENSITY_PROMPT_VERSION = "density-v4.16.3"
+INTERACTION_PROMPT_VERSION = "density-interaction-v3.7.3"
 
 INVALID_STUDENT_RESPONSES = frozenset(
     {"學生發言", "學生回答", "請填入學生發言", "response", "學生的回答"}
@@ -77,6 +78,19 @@ INVALID_STUDENT_RESPONSES = frozenset(
 
 class InvalidStudentOutput(RuntimeError):
     """An HTTP response arrived, but the model supplied no usable student utterance."""
+
+
+def _peer_fallback(partner: str, message: str, state: StudentState) -> str:
+    """Keep a failed peer invitation on the current topic and avoid sending the same question twice."""
+    if re.search(r"切|鋸|兩半", message):
+        prompts = ("切成兩半後，你覺得哪個量會變？", "你覺得切開前後，密度會差在哪？")
+    elif re.search(r"讀數|秤|重量|重|輕|克", message):
+        prompts = ("你是看哪個數字判斷的？", "你覺得哪一個比較重？")
+    else:
+        prompts = ("你覺得剛才那個例子該怎麼看？", "你剛才是怎麼判斷的？")
+    previous = {item["content"] for item in state.memory if item["role"] == "assistant"}
+    return next((f"{partner}，{q}" for q in prompts if f"{partner}，{q}" not in previous),
+                f"{partner}，你可以舉個例子嗎？")
 
 
 def _utterance_key(text: str) -> str:
@@ -325,13 +339,15 @@ class OllamaProvider(LLMProvider):
         alignment_failures = teacher_alignment_failures(
             alignment_question,
             teacher_move,
-            text,
+            response,
+            public_history=state.public_history,
         )
         if alignment_failures:
             reasons.extend(alignment_failures)
             text, guarded_emotion = contextual_fallback_response(profile.id, teacher_move)
             if "reversed_mass_readings" in reasons or "missed_observation" in reasons:
                 text = "我不太確定，能再看一下秤上的數字嗎？"
+                guarded_emotion = "confused"
             if "unintroduced_material" in reasons:
                 text = "我有點搞混了，這題是要看哪個占的空間比較小嗎？"
         if interaction in ("peer_rebuttal", "rebuttal") and weight_claim(teacher_message) is True:
@@ -347,7 +363,7 @@ class OllamaProvider(LLMProvider):
                 reasons.append("repeated_question")
                 text = "我還沒想好，這裡我有點卡住。"
                 guarded_emotion = "confused"
-        if interaction in ("auto", "student_followup", "teacher_followup") and behavior_type == "on_task":
+        if interaction in ("auto", "student_followup", "teacher_followup", "peer_reply", "ask_peer", "ask_teacher") and behavior_type != "silent":
             current = _utterance_key(response)
             if len(current) >= 5 and any(
                 item["role"] == "assistant" and _utterance_key(item["content"]) == current
@@ -356,7 +372,35 @@ class OllamaProvider(LLMProvider):
                 reasons.append("repeated_answer")
                 text = "我還沒想好怎麼說。"
                 guarded_emotion = "confused"
-        if state.public_history and behavior_type == "on_task":
+        if interaction in ("student_followup", "teacher_followup") and state.memory and behavior_type != "silent":
+            previous = state.memory[-1]["content"]
+            plain = _utterance_key(response)
+            earlier = _utterance_key(previous)
+            if "repeated_answer" not in reasons and len(earlier) >= 6 and plain.rstrip("吧呢啊") == earlier.rstrip("吧呢啊"):
+                reasons.append("repeated_answer")
+                text, guarded_emotion = "我還沒想好怎麼說。", "confused"
+            prior_claim = re.search(r"(甲|乙|木頭|木塊|鐵塊|鐵|紅盒|藍盒).{0,6}(?:比較|較|更)(重|輕)", previous)
+            choice = re.fullmatch(r"(?:我猜|我選|我會選|是)?(甲|乙|木頭|木塊|鐵塊|鐵|紅盒|藍盒)[。！!吧呢啊]*", previous)
+            direction = re.search(r"(?:哪|誰).{0,8}(?:比較|較|更)(重|輕)", alignment_question)
+            if prior_claim:
+                claim = prior_claim.groups()
+            elif choice and direction:
+                claim = (choice.group(1), direction.group(1))
+            else:
+                claim = None
+            if direction and re.search(r"怎麼知道|為什麼|怎麼判斷|根據", teacher_message) and re.fullmatch(
+                r"(?:我猜|我選|我會選|是)?(?:甲|乙|木頭|木塊|鐵塊|鐵|紅盒|藍盒)[。！!吧呢啊]*", response
+            ):
+                reasons.append("circular_reason")
+                text, guarded_emotion = "我只是猜的，還沒想好怎麼比。", "confused"
+            if claim and re.search(r"怎麼知道|為什麼|怎麼判斷|根據", teacher_message):
+                name, relation = claim
+                repeats = re.search(rf"{name}.{{0,8}}(?:比較|較|更){relation}", response)
+                has_reason = re.search(r"克|數字|秤|拿起來|摸|體積|大小|材料|密度|看起來|手感|不確定|不知道|讀數", response)
+                if repeats and not has_reason:
+                    reasons.append("circular_reason")
+                    text, guarded_emotion = "我只是猜的，還沒想好怎麼比。", "confused"
+        if state.public_history and behavior_type != "silent":
             if re.match(rf"^{profile.name}(?:[：:，,]|同意|覺得|認為|說|回答|不太同意)", response):
                 reasons.append("speaker_label")
                 text = re.sub(rf"^{profile.name}[：:，,]?", "", text).strip()
@@ -374,22 +418,35 @@ class OllamaProvider(LLMProvider):
                     reasons.append("copies_public_speech")
                     text, guarded_emotion = "我還沒想好怎麼說。", "confused"
                     break
-        if intent in response or any(marker in response for marker in (
+        if state.public_history and re.search(r"我爸|我媽|我哥|我姊|我家|我們家", response):
+            for line in state.public_history:
+                label, _, speech = line.partition("：")
+                if label.endswith(("教師", profile.name)):
+                    continue
+                if any(term in speech and term in response for term in ("我爸", "我媽", "我哥", "我姊", "我家", "我們家")):
+                    if any(item in speech and item in response for item in ("螺絲", "塑膠零件", "骰子", "水壺", "槌子", "蠟筆", "金屬")):
+                        reasons.append("borrowed_experience")
+                        text, guarded_emotion = "我也有遇過類似的，但一時想不起來。", "confused"
+                        break
+        if intent in response or len(re.findall(r"密度的計算方式|材料切割與密度的關係|密度單位換算", response)) >= 2 or any(marker in response for marker in (
             "口吻與推理方式", "不是固定答案", "逐字複述", "逐字照抄", "只輸出 JSON", "你自己的經驗：",
-            "本輪", "行為規劃", "幕後決策", "互動優先指示", "先說我觀察到的", "別急著計算公式",
+            "本輪", "行為規劃", "幕後決策", "尚未穩定", "輪到我了", "老師剛才說的問題", "互動優先指示", "先說我觀察到的", "別急著計算公式",
             "只用生活經驗", "先停在你", "說一個猜想", "先備知識", "尚未學過密度的算法", "不知道或不確定",
             "切完會怎樣的直覺", "切了會怎樣的直覺", "說出一個你", "先說你", "只說切完",
         )):
             reasons.append("reads_internal_instructions")
             text, guarded_emotion = "我還不太確定。", "confused"
-        if interaction in ("ask_peer", "ask_teacher", "peer_question") and partner and behavior_type == "on_task":
+        if interaction in ("ask_peer", "ask_teacher", "peer_question") and partner and behavior_type != "silent":
+            if re.search(r"我有什麼想問|我想問什麼|你有什麼想問|想問同學什麼|你想問他哪", response):
+                reasons.append("empty_invitation")
+                text, guarded_emotion = f"{partner}，那要怎麼知道哪個比較密？", "curious"
             if not text.startswith((f"{partner}，", f"{partner},")) or not text.endswith(("？", "?")):
                 reasons.append("wrong_question_target")
                 if text.endswith(("？", "?")) and len(text) <= 45 - len(partner) - 1 and not re.search(r"老師|小[安明哲晴宇]", text):
                     text = f"{partner}，{text}"
                 else:
                     text = (f"{partner}，你也是不知道要先看哪個嗎？" if interaction == "peer_question"
-                            else f"{partner}，你覺得剛才那個例子該怎麼看？")
+                            else _peer_fallback(partner, teacher_message, state))
                 guarded_emotion = "curious"
         if "硬度" in teacher_message and "密度" not in teacher_message and mentions_density_formula(response):
             reasons.append("unasked_relation")
@@ -422,6 +479,13 @@ class OllamaProvider(LLMProvider):
                     guarded_emotion = "curious"
                 else:
                     text, guarded_emotion = contextual_fallback_response(profile.id, teacher_move)
+        if interaction == "ask_peer" and partner and any(
+            item["role"] == "assistant" and _utterance_key(item["content"]) == _utterance_key(text)
+            for item in state.memory
+        ):
+            if "repeated_answer" not in reasons:
+                reasons.append("repeated_answer")
+            text, guarded_emotion = _peer_fallback(partner, teacher_message, state), "curious"
         return text, guarded_emotion, reasons
 
     @staticmethod
@@ -442,12 +506,14 @@ class OllamaProvider(LLMProvider):
         plan = build_behavior_plan(profile, state, teacher_message)
         behavior_type = plan.behavior_type
         matching_examples = response_examples_for(profile.id, plan.teacher_move)
+        if "盒" in teacher_message and "鐵" not in teacher_message and "木" not in teacher_message:
+            matching_examples = tuple(ex for ex in matching_examples if "鐵" not in ex.student and "木" not in ex.student)
         examples = "\n".join(
             f"- 教師：{example.teacher}\n  學生：{example.student}"
             + (f"\n  教師追問：{example.followup[0]}\n  學生：{example.followup[1]}" if example.followup else "")
             for example in matching_examples
         ) or "- 本題型沒有角色示例；只依教師當輪問題與行為規劃回答。"
-        plan_summary = f"{plan.understanding}。{plan.intent}。{plan.response_focus}"
+        plan_summary = f"{plan.understanding.split('；', 1)[0]}。{plan.intent}。{plan.response_focus}"
         misconception = profile.misconception
         if profile.id == "reserved":
             misconception = plan.misconception
@@ -507,29 +573,31 @@ class OllamaProvider(LLMProvider):
             instruction = "老師問具體問題時，先回答那個問題。若有疑問，接著才向老師或同學提問。"
         if interaction in ("auto", "teacher_followup", "student_followup") and plan.teacher_move == "weight_comparison":
             instruction = "回答誰比較重或輕。題目有秤的讀數時，只比克數。沒有讀數時可以猜。"
-        if "切" in teacher_message and "會變" in teacher_message and behavior_type == "hesitant":
+        if "切" in teacher_message and "會變" in teacher_message and behavior_type == "hesitant" and interaction in ("auto", "standard"):
             instruction = "你拿著切成兩半的東西，心裡在猶豫。可以只說一小句。"
         if experience and not familiarity and interaction in ("standard", "auto", "student_followup"):
             instruction = "用自己的生活經驗回答，說出你摸到或拿起來的感覺。講一件事就好，別問老師。"
         if familiarity and interaction in ("standard", "auto", "teacher_followup", "student_followup"):
             instruction = "只回答有沒有聽過，或在哪裡聽過。說完就停，不要解釋意思、計算方式或反問定義。"
-        if plan.teacher_move == "lesson_topic":
+        if plan.teacher_move == "lesson_topic" and interaction in ("auto", "standard"):
             instruction = "只說今天要上的單元名稱。"
         if interaction in ("auto", "standard") and "克" in teacher_message and "發現什麼" in teacher_message:
             instruction = "先指出前後哪個數字變了，或說出一個你看不懂的地方。"
-        if "硬度" in teacher_message and "密度" not in teacher_message:
+        if interaction in ("auto", "standard") and "硬度" in teacher_message and "密度" not in teacher_message:
             instruction = "老師在問重跟硬有沒有關係。用自己的觀察回答，不要背密度公式。"
         if state.recent_public_question:
             if interaction in ("auto", "standard"):
                 instruction = "只挑同學最後說的一點，講你自己的理由或疑問。別先重述他的例子。用我來說，最多 30 字。"
             elif interaction == "ask_peer":
                 instruction += " 接著剛才的題目問同學。"
+        if interaction == "student_followup" and re.search(r"為什麼|怎麼判斷|怎麼知道|怎麼想|根據", teacher_message):
+            instruction = "補一個上一句沒說過的理由。看得到數字就用一個讀數，想不到就說哪裡卡住。"
         if state.public_history:
             system_prompt += (
                 "\n公開對話只供回想，別人的經驗和猜測不代表你的想法。"
                 "輪到你時只說一句自己的話，省略姓名和旁白。"
             )
-        if "看到什麼" in teacher_message and "克" in teacher_message:
+        if interaction in ("auto", "standard") and "看到什麼" in teacher_message and "克" in teacher_message:
             instruction = "先講一個你從秤上數字看出的差別，或說明你看不懂哪個數字。"
         if observing:
             instruction += " 只討論眼前的讀數或哪一個比較重，暫時不談算法。"
@@ -544,6 +612,10 @@ class OllamaProvider(LLMProvider):
         context = [f"教學主題：{topic}"]
         if state.public_history:
             context.extend(("最近的公開對話", *state.public_history))
+        readings = current_mass_readings(teacher_message, state.public_history)
+        if len(readings) == 2 and re.search(r"重|輕|讀數|數字|秤|克|怎麼知道|怎麼判斷", teacher_message):
+            values = "、".join(f"{name} {value:g} 克" for name, value in readings.items())
+            context.append(f"最近一次量到的重量：{values}。以最新讀數為準。")
         if state.recent_public_question:
             reference = state.recent_public_question
             if interaction in ("auto", "standard"):
@@ -553,7 +625,7 @@ class OllamaProvider(LLMProvider):
                 context.append(f"這輪大家正在討論的題目：{reference}")
         context.append(f"{speaker}剛才說：{teacher_message}")
         if state.public_history:
-            context.append("輪到你了。用自己的話回答上面最後一句。")
+            context.append("用自己的話回答剛才的問題。")
         messages.append({"role": "user", "content": "\n".join(context)})
         try:
             raw_response, raw_emotion = self._chat(messages)
@@ -579,6 +651,9 @@ class OllamaProvider(LLMProvider):
             )
 
         feedback = {
+            "borrowed_experience": "那是同學的經驗，請用自己的例子或明確說出是誰講的",
+            "circular_reason": "補一個新的理由，像是讀數或手感，說不出來也可以說你只是猜的",
+            "empty_invitation": "直接問一件你真的想知道的事，不要把老師的邀請問回去",
             "unasked_relation": "回到老師問的重量和硬度，說你自己的猜想或疑問",
             "speaker_label": "用第一人稱直接說話，省略姓名和冒號",
             "copies_public_speech": "不要重複別人的原句，挑一點說你自己的理由或疑問",
@@ -586,7 +661,7 @@ class OllamaProvider(LLMProvider):
             "contradictory_familiarity": "只說一個答案，有印象就說在哪裡見過，不確定也可以",
             "unasked_definition": "老師只問有沒有聽過，回答有或沒有就好，別說定義或算法",
             "premature_formula": "還沒學到算法，請只說一個觀察、猜想或疑問",
-            "reversed_mass_readings": "剛才把秤上的讀數看反了，請重新看每個物件的克數",
+            "reversed_mass_readings": "核對最新讀數與問題問的方向，說出一個正確的數字或表示沒看清楚",
             "missed_observation": "先提一個你看到的數字或比較結果",
             "unintroduced_material": "這一題沒有指明材料，請用題目提供的體積來稱呼物件",
             "repeats_disputed_claim": "你原本不同意只看重量，請說出你在意的另一個條件",
@@ -608,6 +683,7 @@ class OllamaProvider(LLMProvider):
         omit_retry_context = {
             "premature_formula", "unasked_definition", "unasked_calculation", "unasked_relation",
             "reads_internal_instructions", "copies_public_speech", "speaker_label",
+            "borrowed_experience", "empty_invitation", "repeated_answer", "circular_reason", "reversed_mass_readings",
         }
         if raw_response is not None and not omit_retry_context.intersection(first_failures):
             retry_messages.append({
@@ -802,7 +878,7 @@ class MockProvider(LLMProvider):
         if behavior_type == "silent":
             response = "……"
             emotion = "embarrassed"
-        elif behavior_type == "hesitant":
+        elif behavior_type == "hesitant" and interaction not in ("ask_peer", "ask_teacher"):
             response = "我不知道……我還沒想清楚。"
             emotion = "embarrassed"
         elif plan.teacher_move == "lesson_topic" and interaction in ("auto", "standard"):

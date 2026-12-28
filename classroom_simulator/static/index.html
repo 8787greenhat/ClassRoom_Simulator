@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>試教課堂 · ClassRoom Simulator</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3">
+  <link rel="stylesheet" href="/static/styles.css?v=4">
   <script src="/static/hints.js?v=3" defer></script>
   <script src="/static/voice.js?v=2" defer></script>
-  <script src="/static/app.js?v=3" defer></script>
+  <script src="/static/app.js?v=4" defer></script>
 </head>
 <body class="workspace">
   <header class="bar">
@@ -56,6 +56,7 @@
         </section>
       </div>
       <form id="message-form" class="composer">
+        <p id="gemini-notice" hidden>選用 Gemini 時，系統會將本輪發言、近期公開對話、學生設定及該生的個人記憶傳給 Google。請使用模擬內容。每次請求至少間隔 20 秒。</p>
         <div class="turn-line">
           <p id="turn-status" role="status" aria-atomic="true"></p>
           <button type="button" id="board-button" aria-haspopup="dialog" disabled>教具與黑板</button>

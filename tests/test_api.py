@@ -55,6 +55,44 @@ class ModelSelectionApiTests(unittest.TestCase):
         self.assertEqual(failure.exception.status_code, 503)
         self.assertEqual(main.get_session(sid)["events"], [])
 
+    def test_gemini_is_available_without_ollama_and_can_switch_mid_lesson(self):
+        sid = main.create_session(main.CreateSessionRequest())["session"]["id"]
+        main.send_message(sid, main.TeacherMessageRequest(message="大家好！", provider="mock"))
+        with patch.object(main.ollama, "installed_models", side_effect=RuntimeError), \
+                patch.object(main.GeminiProvider, "__init__", return_value=None), \
+                patch.object(main.GeminiProvider, "model", main.GeminiProvider.default_model, create=True), \
+                patch.object(main.GeminiProvider, "_chat", return_value=("我覺得鐵塊比較重。", "neutral")):
+            gemini = main.models()["gemini"]
+            self.assertTrue(gemini["configured"])
+            result = main.send_message(sid, main.TeacherMessageRequest(
+                message="小安，鐵塊跟木塊哪個比較重？", provider="gemini", model=gemini["model"],
+            ))
+        meta = result["events"][-1]["metadata"]
+        self.assertEqual(meta["provider"], "gemini")
+        self.assertEqual(meta["model"], gemini["model"])
+        self.assertFalse(meta["fallback_used"])
+
+    def test_gemini_errors_keep_the_turn_uncommitted(self):
+        sid = main.create_session(main.CreateSessionRequest())["session"]["id"]
+        request = main.TeacherMessageRequest(message="小安，你聽過密度嗎？", provider="gemini")
+        with patch.object(main.GeminiProvider, "__init__", side_effect=ValueError):
+            self.assertFalse(main.models()["gemini"]["configured"])
+            with self.assertRaises(HTTPException) as missing:
+                main.send_message(sid, request)
+        self.assertEqual(missing.exception.status_code, 503)
+        with patch.object(main.GeminiProvider, "__init__", return_value=None), \
+                patch.object(main.GeminiProvider, "_chat", side_effect=RuntimeError("HTTP 429")):
+            with self.assertRaises(HTTPException) as limited:
+                main.send_message(sid, request)
+        self.assertEqual(limited.exception.status_code, 503)
+        self.assertIn("65", limited.exception.detail)
+        with self.assertRaises(HTTPException) as invalid:
+            main.send_message(sid, main.TeacherMessageRequest(
+                message=request.message, provider="gemini", model="unsupported",
+            ))
+        self.assertEqual(invalid.exception.status_code, 422)
+        self.assertEqual(main.get_session(sid)["events"], [])
+
     def test_explicit_mock_is_identified_without_ollama_model_or_fallback(self):
         sid = main.create_session(main.CreateSessionRequest())["session"]["id"]
         reply = main.send_message(sid, main.TeacherMessageRequest(message="今天上哪個單元？", provider="mock"))

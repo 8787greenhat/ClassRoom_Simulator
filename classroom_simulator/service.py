@@ -6,11 +6,11 @@ from uuid import uuid4
 
 from .behavior import DENSITY_TERMS, classify_teacher_move, is_followup_question
 from .db import Database
-from .dialogue import decide, teacher_requests_silence
+from .dialogue import addressed_student, decide, peer_request, teacher_requests_silence
 from .engagement import update_engagement_after_response
 from .learning import confirm_learning_from_response, mentions_density_formula, stage_teacher_evidence
 from .llm import INTERACTION_PROMPT_VERSION, LLMProvider, ResilientProvider
-from .models import StudentProfile, StudentState
+from .models import AgentReply, StudentProfile, StudentState
 from .roles import PROFILES_BY_ID, STUDENT_PROFILES
 
 
@@ -85,13 +85,9 @@ class ClassroomService:
         states: dict[str, StudentState],
         turn: int,
     ) -> StudentProfile:
-        # Prefer a direct address, then fall back to the first name in the utterance.
-        names = "|".join(re.escape(p.name) for p in STUDENT_PROFILES)
-        speech = re.sub(r"^【黑板】[^\n]*\n", "", message)
-        address = re.search(rf"(?:^|[，,。！？!?：:\s])\s*({names})(?=[，,：:\s]|你)", speech)
-        first = address or re.search(f"({names})", speech)
-        if first:
-            return next(p for p in STUDENT_PROFILES if p.name == first.group(1))
+        name = addressed_student(message)
+        if name:
+            return next(p for p in STUDENT_PROFILES if p.name == name)
 
         normalized = message.lower()
         if any(keyword in normalized for keyword in ("錯", "迷思", "越重", "為什麼不能")):
@@ -141,8 +137,11 @@ class ClassroomService:
             teacher_meta["hint_id"] = hint_id
         mode = interaction
         partner = None
-        if pending:
-            named = any(p.name in message for p in STUDENT_PROFILES)
+        named = addressed_student(message)
+        peer = peer_request(message, profile.name) if mode in ("auto", "ask_peer") else None
+        if peer or mode == "ask_peer":
+            mode = "ask_peer"
+        elif pending:
             if not named or profile.id == last["speaker_id"]:
                 profile = PROFILES_BY_ID[last["speaker_id"]]
                 mode = "teacher_followup"
@@ -156,20 +155,20 @@ class ClassroomService:
             mode = "student_followup"
         elif mode == "auto" and re.search(r"(?:想|要|可以)(?:問|提問)|有什麼問題", message):
             mode = "ask_peer" if "同學" in message else "ask_teacher"
-        elif mode == "auto" and any(p.name in message for p in STUDENT_PROFILES) and not any(
+        elif mode == "auto" and named and not any(
             mark in message for mark in ("？", "?", "說說看", "回答")
         ):
             if (any(term in message for term in DENSITY_TERMS) and profile.id in ("active", "typical")
                     and classify_teacher_move(message) != "lesson_topic"):
                 mode = "ask_teacher"
         if interaction != "standard":
-            directed = profile.id if mode != "auto" or any(p.name in message for p in STUDENT_PROFILES) else None
+            directed = profile.id if mode != "auto" or named else None
             if interaction == "auto" and teacher_requests_silence(message):
                 directed = None
             decision = decide(
                 states, message, turn, directed_id=directed,
                 directed_intent="question" if mode in ("ask_teacher", "ask_peer") else "answer",
-                directed_reason="接續上一輪" if pending or mode == "student_followup" else "教師點名或指定互動",
+                directed_reason="接續上一輪" if mode in ("teacher_followup", "student_followup") else "教師點名或指定互動",
             )
             teacher_meta["dialogue"] = decision
             if decision["selected_id"] is None:
@@ -183,11 +182,32 @@ class ClassroomService:
             if not directed and mode == "auto":
                 intent = decision["candidates"][profile.id]["intent"]
                 mode = {"question": "ask_teacher", "rebuttal": "rebuttal"}.get(intent, "auto")
+        clarification = None
         if mode == "ask_peer":
             candidates = [p for p in STUDENT_PROFILES if p.id != profile.id]
-            partner = min(
-                candidates, key=lambda p: (states[p.id].participation_count, states[p.id].last_spoke_turn)
-            ).name
+            if peer in ("他", "她"):
+                mentioned = [p.name for p in candidates if p.name in message]
+                if not mentioned:
+                    mentioned = list(dict.fromkeys(
+                        PROFILES_BY_ID[e["speaker_id"]].name for e in history
+                        if e["speaker_type"] == "student" and e["speaker_id"] != profile.id
+                        and e["turn_number"] >= turn - PUBLIC_HISTORY_TURNS
+                        and e["metadata"].get("behavior_type") != "silent"
+                    ))
+                if len(mentioned) == 1:
+                    peer = mentioned[0]
+                else:
+                    mode = "ask_teacher"
+                    partner = "老師"
+                    clarification = AgentReply(
+                        response="老師，你是說哪一位同學？", emotion="confused",
+                        provider=f"{(provider or self.provider).name}-guarded",
+                        guarded=True, guard_reason="ambiguous_peer",
+                    )
+            if mode == "ask_peer":
+                partner = peer if peer and peer != "同學" else min(
+                    candidates, key=lambda p: (states[p.id].participation_count, states[p.id].last_spoke_turn)
+                ).name
         elif mode == "ask_teacher":
             partner = "老師"
         selected_provider = provider or self.provider
@@ -202,6 +222,12 @@ class ClassroomService:
             state.recent_public_question = next(
                 (e["content"] for e in reversed(history) if e["speaker_type"] == "teacher"), ""
             )
+            if peer == partner:
+                opinion = next((e["content"] for e in reversed(history)
+                                if e["speaker_type"] == "student" and PROFILES_BY_ID[e["speaker_id"]].name == partner
+                                and e["metadata"].get("behavior_type") != "silent"), "")
+                if opinion:
+                    state.recent_public_question += f"\n{partner}剛才說：{opinion}"
         elif mode in ("auto", "standard") and re.search(r"同意|贊成|反對|想法|說法|說的|看法", message):
             # Give the respondent the cited classmate's delivered words, never their private memory.
             for event in reversed(history):
@@ -216,7 +242,7 @@ class ClassroomService:
         events = [dict(speaker_type="teacher", speaker_id=None, content=message,
                        metadata=teacher_meta, created_at=self.now())]
         student = self._student_event(session, turn, profile, state, message, selected_provider,
-                                      staged_learning, mode, partner)
+                                      staged_learning, mode, partner, clarification=clarification)
         events.append(student)
         speakers = [state]
         target = student["metadata"].get("target_id")
@@ -256,9 +282,11 @@ class ClassroomService:
         self.database.commit_turn(session_id, turn, events, speakers)
         return self.snapshot(session_id)
 
-    def _student_event(self, session, turn, profile, state, message, provider, evidence, mode, partner):
+    def _student_event(self, session, turn, profile, state, message, provider, evidence, mode, partner, *, clarification=None):
         args = (profile, state, message, session["topic"], session["objective"])
-        if mode == "standard":
+        if clarification:
+            reply = clarification
+        elif mode == "standard":
             reply = provider.reply(*args)
         else:
             reply = provider.reply(*args, interaction=mode, partner=partner)
@@ -276,7 +304,8 @@ class ClassroomService:
             profile,
             evidence,
             reply.response,
-            response_eligible=not target and not mode.startswith("peer_") and not reply.guarded and not reply.fallback_used,
+            response_eligible=not target and not mode.startswith(("peer_", "ask_"))
+            and not reply.guarded and not reply.fallback_used,
             confirmation_source=reply.provider,
         )
         turn_engagement = (

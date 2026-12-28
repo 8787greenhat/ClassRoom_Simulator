@@ -35,6 +35,10 @@
 
 - density-v4.15.1 與 density-interaction-v3.6.1 讓學生讀取最近四輪公開發言，保留個人記憶。詳見 ADR-025 與開發紀錄 B059–B073。
 
+- density-v4.16.1、density-interaction-v3.7.1 與 dialogue-v1.3.2 加入分句點名、同儕轉問、局部學習證據、讀數更正與追問檢查。詳見 ADR-026。
+
+- density-v4.16.3 與 density-interaction-v3.7.3 強化讀數與追問檢查。試教逐輪選用 Gemini，開發評測以同一組合成教師發言重播。詳見 ADR-027。
+
 ## 研究焦點
 
 1. 多位學生角色是否能保持可辨識且一致的行為？

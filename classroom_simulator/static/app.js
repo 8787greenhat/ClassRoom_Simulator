@@ -365,15 +365,20 @@ function render(snapshot) {
 }
 
 async function checkHealth() {
-  const mock = elements.model.selectedOptions[0]?.dataset.provider === "mock";
+  const provider = elements.model.selectedOptions[0]?.dataset.provider;
+  document.querySelector("#gemini-notice").hidden = provider !== "gemini";
   elements.status.classList.remove("online", "fallback");
-  if (mock) {
+  if (provider === "gemini") {
+    elements.status.textContent = "Gemini 3.5 Flash-Lite · 線上";
+    return;
+  }
+  if (provider === "mock") {
     elements.status.textContent = "mock · 固定模擬回應";
     return;
   }
   try {
     const health = await request("/api/health");
-    if (elements.model.selectedOptions[0]?.dataset.provider === "mock") return;
+    if (elements.model.selectedOptions[0]?.dataset.provider) return;
     if (health.ollama_available) {
       elements.status.textContent = `Ollama · ${elements.model.value || health.model}`;
       elements.status.classList.add("online");
@@ -382,7 +387,7 @@ async function checkHealth() {
       elements.status.classList.add("fallback");
     }
   } catch {
-    if (elements.model.selectedOptions[0]?.dataset.provider !== "mock") elements.status.textContent = "服務未連線";
+    if (!elements.model.selectedOptions[0]?.dataset.provider) elements.status.textContent = "服務未連線";
   }
 }
 
@@ -405,6 +410,16 @@ async function loadModels() {
       option.textContent = formatModelOption(model);
       option.selected = model.name === payload.default;
       elements.model.append(option);
+    }
+    if (payload.gemini) {
+      const gemini = document.createElement("option");
+      gemini.value = payload.gemini.model;
+      gemini.dataset.provider = "gemini";
+      gemini.disabled = !payload.gemini.configured;
+      gemini.textContent = gemini.disabled
+        ? "Gemini 3.5 Flash-Lite（尚未設定 API 金鑰）"
+        : "Gemini 3.5 Flash-Lite（線上）";
+      elements.model.append(gemini);
     }
   } catch {
     elements.model.innerHTML = '<option value="">Ollama 預設模型（重試）</option>';
@@ -450,7 +465,9 @@ elements.form.addEventListener("submit", async (event) => {
   if (!message || !state.sessionId || state.busy || state.dictating) return;
   toggleHints(false);
   elements.turnStatus.classList.remove("error");
-  elements.turnStatus.textContent = "等待學生回應…";
+  elements.turnStatus.textContent = elements.model.selectedOptions[0]?.dataset.provider === "gemini"
+    ? "等待 Gemini 回應…重試或同儕接話會增加等待時間。"
+    : "等待學生回應…";
   setBusy(true);
   try {
     render(await request(`/api/sessions/${state.sessionId}/messages`, {

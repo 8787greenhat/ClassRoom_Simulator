@@ -6,6 +6,10 @@ from .behavior import DENSITY_TERMS, classify_teacher_move
 from .models import StudentState
 from .roles import STUDENT_PROFILES
 
+NAMES = "|".join(p.name for p in STUDENT_PROFILES)
+ADDRESS = re.compile(rf"(?:^|[，,。！？!?；;：:\s]|現在|接下來|換|請|讓|改請)\s*({NAMES})(?=[，,：:\s]|你|先|來|請|回答|說說|問|接著|等一下|稍後|$)")
+REQUEST = re.compile(r"換你|輪到你|你來|請你|回答|說說|說一下|想問|問問|提問|你覺得|你怎麼|你同意|你能|你可以|你知道|你會|你有|你想|你認為|你看|你猜|你呢|你記得|你還|你剛才是|你剛剛是|來答|先答|先說|先問|直接問|問他|問她")
+
 
 def weight_claim(text: str) -> bool | None:
     if re.search(r"[？?]|同體積|體積相同|體積一樣|大小一樣|一樣大", text):
@@ -18,7 +22,70 @@ def weight_claim(text: str) -> bool | None:
 
 
 def teacher_requests_silence(text: str) -> bool:
-    return bool(re.search(r"先(?:想|等|停|安靜|翻)|不要回答|不用回答|等一下|下課", text))
+    """A pause can be followed by a new instruction, even within one message."""
+    text = re.sub(r"^【黑板】[^\n]*\n", "", text)
+    if "下課" in text:
+        return True
+    pause = False
+    active_speaker = None
+    addressed = None
+    for clause in re.split(r"[。！？!?，,；;\n]", text):
+        name = ADDRESS.search(clause)
+        if name:
+            addressed = name.group(1)
+            if active_speaker and addressed != active_speaker and "等一下" not in clause:
+                pause = False
+        if re.search(r"大家|全班|所有人", clause):
+            addressed = None
+        if active_speaker and re.search(r"其他人|其他同學|其餘的人", clause):
+            continue
+        if re.search(r"不要回答|不用回答|先別回答|先不回答|先(?:想|等|停|安靜|翻)|等一下|先別說|先不要說", clause):
+            if not active_speaker or not addressed or active_speaker == addressed:
+                pause = True
+        if re.search(r"再回答|再說說|現在(?:先|換|請|你|說)|換你|輪到你|請(?:你|大家|同學)?(?:回答|說說|問)|先說|先回答|先問|你來答|你來說", clause) and not re.search(r"不要|不用|先別|先不|等一下我再", clause):
+            pause = False
+        elif pause and re.search(rf"(?:{NAMES})\s*(?:你|來|請)|你覺得|你能|你會|你怎麼|哪(?:一)?(?:個|塊|邊|樣)|誰比較", clause) and "等一下" not in clause:
+            pause = False
+        elif pause and addressed and re.search(r"嗎$|呢$|誰|哪個|哪一塊|為什麼|怎麼", clause) and not re.search(r"等一下|先想|先等|不要|不用|先不", clause):
+            pause = False
+        if not pause and addressed and (REQUEST.search(clause) or re.search(r"誰|哪|為什麼|怎麼", clause)):
+            active_speaker = addressed
+    return pause
+
+
+def addressed_student(message: str) -> str | None:
+    """Prefer the first actual request over references to an earlier speaker."""
+    speech = re.sub(r"^【黑板】[^\n]*\n", "", message)
+    addresses = list(ADDRESS.finditer(speech))
+    for index, match in enumerate(addresses):
+        end = addresses[index + 1].start() if index + 1 < len(addresses) else len(speech)
+        portion = speech[match.end():end].lstrip("，,：: ")
+        if (REQUEST.search(portion) or re.search(r"[？?]|哪(?:一)?(?:個|塊|邊|樣)|誰比較", portion)) and not teacher_requests_silence(portion):
+            return match.group(1)
+    if addresses:
+        return addresses[0].group(1)
+    first = re.search(NAMES, speech)
+    return first.group() if first else None
+
+
+def peer_request(message: str, speaker: str) -> str | None:
+    """Return a named addressee, an unresolved pronoun, or an open peer invitation."""
+    speech = re.sub(r"^【黑板】[^\n]*\n", "", message)
+    addresses = list(ADDRESS.finditer(speech))
+    for index, match in enumerate(addresses):
+        if match.group(1) == speaker:
+            end = addresses[index + 1].start() if index + 1 < len(addresses) else len(speech)
+            speech = speech[match.end():end]
+            break
+    speech = re.sub(r"(?:剛才|剛剛|之前|上次|先前)(?:有|曾經)?問", "提過", speech)
+    target = re.search(rf"(?:問問?|提問給|請教)\s*({NAMES}|他|她|同學)|向\s*({NAMES})\s*提問", speech)
+    if target:
+        name = target.group(1) or target.group(2)
+        if name != speaker:
+            return name
+    if re.search(r"(?:問|提問|請教).{0,6}同學|同學.{0,5}(?:問|提問)", speech):
+        return "同學"
+    return None
 
 
 def _intent(state: StudentState, text: str, peer: bool, claim: bool | None) -> tuple[str, str, float]:
@@ -84,4 +151,4 @@ def decide(
             candidates[key]["score"], -states[key].participation_count, -states[key].last_spoke_turn,
         ))
     reason = closed_reason or (directed_reason if directed_id else "依意願與近期參與選擇" if selected else "無人主動接話")
-    return {"version": "dialogue-v1.2", "candidates": candidates, "selected_id": selected, "reason": reason}
+    return {"version": "dialogue-v1.3.2", "candidates": candidates, "selected_id": selected, "reason": reason}

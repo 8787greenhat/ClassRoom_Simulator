@@ -12,7 +12,7 @@
 | `behavior.py` | 分類教師動作、建立結構化 `BehaviorPlan`、篩選同題型角色示例並檢查情境／行為一致 | `StudentProfile`、`StudentState` |
 | `learning.py` | 定義密度概念／迷思、教師證據暫存、學生表現分類與單級提交 | `StudentProfile`、`StudentState` |
 | `engagement.py` | 定義五項參與／情緒狀態、角色初始值、當輪投影與回答後更新 | `StudentProfile`、`StudentState` |
-| `llm.py` | Ollama/Mock 回應、fallback、角色防護 | Ollama HTTP API |
+| `llm.py` | Ollama、Gemini、mock 回應、fallback、角色防護 | Ollama 與 Gemini HTTP API |
 | `db.py` | Session、學生狀態、逐字稿儲存 | SQLite |
 | `evaluation.py` | baseline／holdout 角色評測、來源分類、人工覆核模板與 JSON 結果 | 角色表、LLM providers |
 | `evaluation_jobs.py` | 單一背景 worker、工作狀態、進度、原子 JSON 與新報告覆核 | `evaluation.evaluate_provider()` |
@@ -21,7 +21,7 @@
 
 ## 模型選擇
 
-- `GET /api/models` 透過 Ollama `/api/tags` 回傳本機已安裝模型、參數量、量化與檔案大小；Ollama 不可用時回傳空清單。
+- `GET /api/models` 透過 Ollama `/api/tags` 回傳本機已安裝模型、參數量、量化與檔案大小；Ollama 不可用時本機清單為空。另以 `gemini` 回傳模型名稱與金鑰是否已設定。
 - `POST /api/sessions/{id}/messages` 的 `model` 欄位為選填。未提供時沿用服務預設 provider；提供時必須是 `/api/models` 列出的名稱。
 - 模型是「每輪選擇」而非 session 固定設定，因此沒有修改 SQLite schema，也不影響舊版只送出 `message` 的 API。
 - 學生事件 metadata 保存 `provider` 與 `model`。即使該輪 Ollama 失敗而使用 mock fallback，也保留原本要求的模型名稱，避免分析時誤判。
@@ -38,9 +38,9 @@
        -> _choose_student() 處理點名，auto 模式由 dialogue.decide() 決定接話或沉默
        -> stage_teacher_evidence() 辨識概念關係與理解檢核，只暫存、不更新
        -> recent_public_history() 取前四輪公開發言，準備教師事件
-       -> 依指定來源呼叫 Ollama、mock 或 ResilientProvider
+       -> 依指定來源呼叫 Ollama、Gemini、mock 或 ResilientProvider
             -> build_behavior_plan() 先分類教師動作，再讀取概念與參與／情緒規劃本輪行為
-            -> OllamaProvider.reply() 組合角色示例、個人記憶、近期公開對話與當輪發言
+            -> OllamaProvider.reply() 與繼承此方法的 GeminiProvider 組合角色示例、個人記憶、近期公開對話與當輪發言
                  -> 第一次合格：raw_ollama
                  -> 第一次不合格（含未明示比較條件）：附失敗原因重試一次
                  -> 重試合格：retried

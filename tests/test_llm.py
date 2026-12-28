@@ -149,6 +149,68 @@ class StudentResponseValidationTests(unittest.TestCase):
         self.assertIn("密度", reply.response)
         self.assertNotIn("怎麼比", reply.response)
 
+    def test_corrected_readings_and_private_experiences(self):
+        for role, question, first, second, reason in (
+            ("reserved", "小晴，現在你會選哪個比較重？", "紅盒比較輕。", "我會選紅盒比較重。", "reversed_mass_readings"),
+            ("typical", "小明，還記得哪個比較輕？", "密度的計算方式、材料切割與密度的關係、密度單位換算。", "藍盒比較輕。", "reads_internal_instructions"),
+            ("distracted", "小宇，有相關經驗嗎？", "我爸那盒金屬螺絲也很重。", "我哥那顆骰子很重。", "borrowed_experience"),
+        ):
+            state = StudentState(role, public_history=(
+                "第1輪 教師：紅盒36克，藍盒84克。",
+                "第2輪 小安：我爸那盒金屬螺絲比較重。",
+                "第3輪 教師：更正，紅盒是96克。",
+            ))
+            with self.subTest(role=role), patch.object(OllamaProvider, "_chat", side_effect=[
+                (first, "neutral"), (second, "neutral"),
+            ]) as chat:
+                reply = OllamaProvider().reply(PROFILES_BY_ID[role], state, question, "密度", "理解密度", interaction="auto")
+                self.assertIn(reason, reply.generation_attempts[0]["validation_failures"])
+                self.assertEqual(reply.response, second)
+                self.assertNotIn("尚未穩定", chat.call_args_list[0].args[0][0]["content"])
+
+    def test_peer_rewrite_uses_the_new_topic_instead_of_repeating_a_generic_question(self):
+        state = StudentState("typical", memory=[
+            {"role": "user", "content": "問問小安。"},
+            {"role": "assistant", "content": "小安，你覺得剛才那個例子該怎麼看？"},
+        ])
+        with patch.object(OllamaProvider, "_chat", return_value=("老師，你覺得呢？", "curious")):
+            reply = OllamaProvider().reply(
+                PROFILES_BY_ID["typical"], state, "小明，再問小安一個問題，這次想一想把木塊切成兩半。",
+                "密度", "理解密度", interaction="ask_peer", partner="小安",
+            )
+        self.assertTrue(reply.guarded)
+        self.assertIn("切", reply.response)
+        self.assertTrue(reply.response.startswith("小安，"))
+
+    def test_why_after_a_short_choice_needs_a_new_reason(self):
+        state = StudentState("typical", memory=[
+            {"role": "user", "content": "小明，現在你會選哪個盒子比較重？"},
+            {"role": "assistant", "content": "紅盒"},
+        ], public_history=("第1輪 教師：紅盒96克、藍盒84克。",))
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("因為紅盒現在比較重，所以我會選紅盒比較重。", "neutral"),
+            ("紅盒是96克，比藍盒的84克多。", "neutral"),
+        ]):
+            reply = OllamaProvider().reply(
+                PROFILES_BY_ID["typical"], state, "你怎麼知道的？", "密度", "理解密度", interaction="student_followup"
+            )
+        self.assertIn("circular_reason", reply.generation_attempts[0]["validation_failures"])
+        self.assertEqual(reply.response, "紅盒是96克，比藍盒的84克多。")
+
+    def test_why_followup_retries_a_repeated_answer_even_when_hesitant(self):
+        state = StudentState("reserved", engagement_state={"willingness_to_answer": 0.4}, memory=[
+            {"role": "user", "content": "小晴，切半後密度會變嗎？"},
+            {"role": "assistant", "content": "我不確定，應該會變小吧。"},
+        ])
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("我不確定，應該會變小吧。", "confused"), ("我猜是因為拿起來變輕了。", "confused"),
+        ]):
+            reply = OllamaProvider().reply(
+                PROFILES_BY_ID["reserved"], state, "為什麼？", "密度", "理解密度", interaction="student_followup"
+            )
+        self.assertIn("repeated_answer", reply.generation_attempts[0]["validation_failures"])
+        self.assertEqual(reply.response, "我猜是因為拿起來變輕了。")
+
     def test_public_history_is_not_a_script_to_repeat(self):
         for first, failure in (
             ("西瓜密度小，所以輕，硬度也小，容易切開。", "copies_public_speech"),
