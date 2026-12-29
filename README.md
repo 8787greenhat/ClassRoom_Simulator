@@ -84,8 +84,9 @@ node --test tests/*.js
 
 ## 目前進度
 
-截至 2026-12-29，學生 Prompt 為 `density-v4.16.3`，互動 Prompt 為 `density-interaction-v3.7.3`，對話中樞為 `dialogue-v1.3.2`，評測器為 `2.1`。
+截至 2026-12-29，學生 Prompt 為 `density-v4.17`，互動 Prompt 為 `density-interaction-v3.8`，對話中樞為 `dialogue-v1.3.2`，評測器為 `2.1`。
 
+- B117–B119 以 Gemini 重播三堂 45 輪密度課。B121 離線回放原始回答，驗證完整單位、數值檢核及角色誤判修正。詳見[長課堂分析](docs/evaluations/2026-12-29-density-45-rounds.md)。
 - B111 用 Gemini 重播五輪讀數更正，四則學生發言均首次採用。末輪把黑板資料說成現場看到的指針。
 - B092–B096 重跑五堂密度試教，檢查點名、同儕互問、讀數與學習判斷。另以 B099、B100 驗證原有固定案例。詳見[開發紀錄](docs/DEVELOPMENT_LOG.md)。
 - B067 重跑五輪，小明接續小安談西瓜硬度，仍混淆硬度與密度。B068 十輪課堂中小明能接續追問，小哲仍會重述老師的問題。

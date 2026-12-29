@@ -125,7 +125,60 @@ def _sync_legacy_strength(profile: StudentProfile, state: StudentState) -> None:
         state.misconception_strength = state.misconception_beliefs.get(primary, 0)
 
 
-def classify_teacher_evidence(message: str) -> dict:
+_NUMBER = r"\d+(?:\.\d+)?"
+_MEASUREMENTS = re.compile(
+    rf"({_NUMBER})\s*(?:公克|克|g)\s*[、，,和及]?\s*(?:體積(?:是|為)?)?\s*({_NUMBER})\s*(?:立方公分|cm[³3])"
+)
+
+
+def _calculation_task(message: str, history: tuple[str, ...]) -> list[tuple[float, float]]:
+    """Use paired measurements from a density exercise, never a classmate's guess."""
+    if "密度" not in message or not re.search(r"多少|怎麼算|算出|算算|計算", message):
+        return []
+    readings = _MEASUREMENTS.findall(message)
+    comparing_parts = re.search(r"整塊.*半塊|半塊.*整塊", message)
+    if not readings and comparing_parts:
+        for line in reversed(history):
+            if not re.match(r"第\d+輪 教師：", line):
+                continue
+            if "整塊" in line and "半塊" in line:
+                readings = _MEASUREMENTS.findall(line)
+                break
+            if re.search(r"換一|改成|更正|克|立方公分", line):
+                break
+    if any(float(v) <= 0 for _, v in readings):
+        return []
+    if comparing_parts and len(readings) != 2:
+        return []
+    return [(float(m), float(v)) for m, v in readings]
+
+
+def _verified_calculation(response: str, readings: list[tuple[float, float]]) -> bool:
+    if not readings or re.search(r"[？?]|不知道|不會|不懂|不是|不對|算錯|猜|嗎[。！]?$", response):
+        return False
+    equations = re.findall(
+        rf"({_NUMBER})\s*(?:克|公克)?\s*(?:除以|÷|[/／])\s*({_NUMBER})\s*(?:立方公分)?\s*(?:也是|是|等於|[=＝])\s*({_NUMBER})",
+        response,
+    )
+    if not equations or len(equations) != len(readings):
+        return False
+    for (mass, volume), (left, right, result) in zip(readings, equations):
+        if (float(left), float(right)) != (mass, volume) or abs(float(result) - mass / volume) > 1e-9:
+            return False
+    if re.search(r"公斤|kg|立方公尺|(?<!c)m[³3]", response):
+        return False
+    if re.search(rf"(?:密度(?:就是|是|為|等於)|等於)\s*{_NUMBER}\s*克(?!每|[/／])", response):
+        return False
+    stated_results = re.findall(
+        rf"密度(?:就是|是|為|等於|[=＝])\s*({_NUMBER})(?![\d.]|\s*(?:除以|÷|[/／]))", response
+    )
+    return all(
+        any(abs(float(value) - mass / volume) < 1e-9 for mass, volume in readings)
+        for value in stated_results
+    )
+
+
+def classify_teacher_evidence(message: str, public_history: tuple[str, ...] = ()) -> dict:
     mass = any(term in message for term in ("質量", "重量"))
     volume = any(term in message for term in ("體積", "占空間", "大小"))
     ratio_relation = any(
@@ -141,6 +194,9 @@ def classify_teacher_evidence(message: str) -> dict:
         for term in ("請舉例", "舉個例", "再說一次", "用自己的話", "對不對", "試著說", "你能說", "說說看", "為什麼")
     )
 
+    readings = _calculation_task(message, public_history)
+    if readings:
+        has_check = True
     concepts: list[str] = []
     if mass and volume and ratio_relation and not re.search(r"不是質量除以體積|不能用質量除以體積", message):
         concepts.extend(("mass", "volume", "density_ratio"))
@@ -149,6 +205,8 @@ def classify_teacher_evidence(message: str) -> dict:
             concepts.append("mass")
         if any(term in message for term in ("體積是", "體積表示", "占多少空間")) or re.search(r"體積.{0,5}(?:少一半|減半|剩一半|變小|變大)", message):
             concepts.append("volume")
+    if readings:
+        concepts.append("density_ratio")
     if material and cutting and invariant:
         concepts.append("material_invariance")
     if unit:
@@ -172,6 +230,7 @@ def classify_teacher_evidence(message: str) -> dict:
         ],
         "targeted_beliefs": targeted_beliefs,
         "understanding_check": has_check,
+        "calculation_readings": readings,
     }
 
 
@@ -181,7 +240,7 @@ def stage_teacher_evidence(
     message: str,
 ) -> dict:
     ensure_concept_state(profile, state)
-    evidence = classify_teacher_evidence(message)
+    evidence = classify_teacher_evidence(message, state.public_history)
     pending = bool(
         evidence["understanding_check"]
         and (evidence["evidence_concepts"] or evidence["targeted_beliefs"])
@@ -189,6 +248,8 @@ def stage_teacher_evidence(
     return {
         **evidence,
         "student_demonstration": {
+            "calculation_verified": False,
+            "explains_ratio": False,
             "evidence_phrases": {},
             "demonstrated_concepts": [],
             "demonstrated_beliefs": [],
@@ -255,18 +316,38 @@ def classify_student_demonstration(response: str, evidence: dict) -> dict:
             r"變大|增加|變重|一樣重|不變|沒變|沒有變|相同", phrases[concept]
         ):
             del phrases[concept]
+    calculation = _verified_calculation(response, evidence.get("calculation_readings", []))
+    if calculation:
+        phrases["density_ratio"] = response
+    elif evidence.get("calculation_readings"):
+        phrases.pop("density_ratio", None)
+    targets = evidence.get("targeted_beliefs", [])
+    if (
+        not evidence.get("calculation_readings")
+        and "heavier_means_denser" in targets
+        and re.search(r"比較重|更重|較重|重量大", stated)
+        and re.search(r"體積(?:也|卻|還|就|比較|更|太|很|都)*大", stated)
+        and re.search(r"(?:平均|每立方公分|每單位體積).{0,12}(?:沒那麼密|比較少|變少|更少|較少|比較小)", stated)
+    ):
+        phrases["density_ratio"] = stated
     demonstrated = [key for key in evidence.get("evidence_concepts", []) if key in phrases]
     beliefs = []
-    targets = evidence.get("targeted_beliefs", [])
     retains_weight_belief = re.search(
         r"不太相信|不相信|(?:越重|比較重|重的東西|重的|重量大)(?:的東西)?(?:就|一定|也|會|越|比較|更|應該|是|都|還是)*(?:越密|比較密|密度(?:就|一定|也|會|越|比較|更|應該|是|都|還是)*大)",
         response,
     )
-    if "heavier_means_denser" in targets and "density_ratio" in demonstrated and not retains_weight_belief:
+    if (
+        "heavier_means_denser" in targets and "density_ratio" in demonstrated
+        and not retains_weight_belief and not calculation
+    ):
         beliefs.append("heavier_means_denser")
     if "smaller_piece_less_dense" in targets and "material_invariance" in demonstrated:
         beliefs.append("smaller_piece_less_dense")
     return {
+        "calculation_verified": calculation,
+        "explains_ratio": "density_ratio" in demonstrated and bool(
+            re.search(r"每(?:一|個|單位)?(?:立方公分|體積)|平均分|同比例|比值", stated)
+        ),
         "demonstrated_concepts": demonstrated,
         "demonstrated_beliefs": beliefs,
         "evidence_phrases": {key: phrases[key] for key in demonstrated},
@@ -288,6 +369,7 @@ def confirm_learning_from_response(
         "decreased": list(staged_evidence.get("decreased", [])),
         "targeted_beliefs": list(staged_evidence.get("targeted_beliefs", [])),
         "understanding_check": bool(staged_evidence.get("understanding_check")),
+        "calculation_readings": staged_evidence.get("calculation_readings", []),
     }
     demonstration = classify_student_demonstration(response, evidence)
     mastery_changes: dict[str, dict[str, int]] = {}

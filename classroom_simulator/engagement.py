@@ -111,6 +111,9 @@ def update_engagement_after_response(
     ensure_engagement_state(profile, state)
     before = dict(state.engagement_state)
     after = {key: _clamp_score(turn_state.get(key, before[key])) for key in ENGAGEMENT_KEYS}
+    # A direct question changes this turn's participation, not the next turn's baseline.
+    for key in ("attention", "willingness_to_answer"):
+        after[key] = min(after[key], before[key])
     status = learning_update.get("status")
 
     if status == "confirmed":

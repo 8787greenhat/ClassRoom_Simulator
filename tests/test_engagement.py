@@ -3,6 +3,7 @@ import unittest
 from classroom_simulator.engagement import (
     ensure_engagement_state,
     initial_engagement_state,
+    project_engagement_for_turn,
     update_engagement_after_response,
 )
 from classroom_simulator.models import StudentState
@@ -29,6 +30,20 @@ class EngagementStateTests(unittest.TestCase):
         self.assertEqual(state.engagement_state["attention"], 1.0)
         self.assertEqual(state.engagement_state["confidence"], 0.0)
         self.assertIn("frustration", state.engagement_state)
+
+    def test_repeated_naming_only_boosts_the_current_turn(self):
+        profile = PROFILES_BY_ID["reserved"]
+        state = StudentState(profile.id)
+        ensure_engagement_state(profile, state)
+        before = dict(state.engagement_state)
+        for _ in range(10):
+            projected = project_engagement_for_turn(profile, state, "小晴，密度怎麼算？")
+            self.assertGreater(projected["willingness_to_answer"], before["willingness_to_answer"])
+            update_engagement_after_response(
+                profile, state, projected, {"status": "no_actionable_evidence"}, "hesitant", guarded=False
+            )
+        self.assertEqual(state.engagement_state["attention"], before["attention"])
+        self.assertEqual(state.engagement_state["willingness_to_answer"], before["willingness_to_answer"])
 
     def test_confirmed_learning_raises_confidence_and_lowers_frustration(self):
         profile = PROFILES_BY_ID["typical"]

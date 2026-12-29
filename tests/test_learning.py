@@ -18,6 +18,66 @@ class DensityLearningStateTests(unittest.TestCase):
         for text in ("質量 ÷ 體積", "m/V", "每立方公分幾克", "質量跟體積的比值", "密度是質量除以體積"):
             self.assertTrue(mentions_density_formula(text), text)
 
+    def test_independent_density_calculation_requires_matching_operands_and_result(self):
+        profile = PROFILES_BY_ID["typical"]
+        question = "小明，金屬球54克，體積20立方公分。密度是多少？"
+        for answer, expected in (
+            ("54除以20是2.7，密度就是2.7克每立方公分。", True),
+            ("54除以20是2.7，密度是2.7公斤。", False),
+            ("54除以20是2.7，密度是3。", False),
+            ("54除以20是2.7嗎？", False),
+            ("54除以20是2.7，但我不懂。", False),
+            ("54除以20是2.8。", False),
+            ("20除以54是0.37。", False),
+            ("12除以6是2。", False),
+        ):
+            with self.subTest(answer=answer):
+                state = StudentState(profile.id)
+                evidence = stage_teacher_evidence(state, profile, question)
+                update = confirm_learning_from_response(
+                    state, profile, evidence, answer, response_eligible=True, confirmation_source="test"
+                )
+                self.assertEqual(update["student_demonstration"]["calculation_verified"], expected)
+                self.assertEqual(update["applied"], expected)
+                self.assertFalse(update["belief_changes"])
+
+    def test_cutting_calculation_uses_both_teacher_measurements(self):
+        profile = PROFILES_BY_ID["typical"]
+        state = StudentState(profile.id)
+        state.public_history = (
+            "第31輪 教師：整塊12克、6立方公分，半塊6克、3立方公分。",
+            "第31輪 小宇：半塊是7克。",
+        )
+        evidence = stage_teacher_evidence(state, profile, "整塊和半塊的密度各是多少？你怎麼算的？")
+        for answer, eligible, expected in (
+            ("整塊的密度是12除以6等於2，半塊是6除以3也是2。", True, True),
+            ("整塊是12除以6等於2，半塊是6除以3也是2。", False, False),
+            ("整塊是12除以6等於2。", True, False),
+            ("整塊是12除以6等於2，半塊是7除以3也是2。", True, False),
+        ):
+            with self.subTest(answer=answer, eligible=eligible):
+                update = confirm_learning_from_response(
+                    state, profile, evidence, answer, response_eligible=eligible, confirmation_source="test"
+                )
+                self.assertEqual(update["applied"], expected)
+                self.assertFalse(update["belief_changes"])
+        state.public_history += ("第32輪 教師：換一組，整塊改成10克。",)
+        self.assertFalse(stage_teacher_evidence(state, profile, "整塊和半塊的密度各是多少？")["calculation_readings"])
+
+    def test_everyday_ratio_explanation_requires_a_claim_not_a_question(self):
+        profile = PROFILES_BY_ID["misconception"]
+        for suffix, expected in (("。", True), ("嗎？", False)):
+            state = StudentState(profile.id, misconception_strength=3)
+            evidence = stage_teacher_evidence(
+                state, profile, "不能只看質量，還要看體積。為什麼比較重的紅盒反而沒那麼密？"
+            )
+            update = confirm_learning_from_response(
+                state, profile, evidence, "紅盒雖然比較重，但它體積大很多，所以平均分下來反而沒那麼密" + suffix,
+                response_eligible=True, confirmation_source="test"
+            )
+            self.assertEqual(update["applied"], expected)
+            self.assertEqual(state.misconception_strength, 2 if expected else 3)
+
     def test_roles_start_with_distinct_concept_and_belief_states(self):
         active_mastery, active_beliefs = initial_concept_state(PROFILES_BY_ID["active"])
         misconception_mastery, misconception_beliefs = initial_concept_state(

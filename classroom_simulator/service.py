@@ -269,7 +269,7 @@ class ClassroomService:
             peer = PROFILES_BY_ID[target]
             peer_state = states[target]
             peer_state.public_formula = message if mentions_density_formula(message) else public_formula
-            peer_state.recent_public_question = state.recent_public_question or message
+            peer_state.recent_public_question = message
             peer_state.public_history = state.public_history
             answer = self._student_event(session, turn, peer, peer_state, student["content"],
                                          selected_provider, {}, peer_mode, profile.name)

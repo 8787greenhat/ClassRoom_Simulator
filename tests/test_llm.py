@@ -539,6 +539,49 @@ class StudentResponseValidationTests(unittest.TestCase):
         response = normalize_student_response("第一句。\n第二句。")
         self.assertEqual(response, "第一句。 第二句。")
 
+    def test_long_conversion_keeps_the_unit_and_rejects_a_false_mass_equality(self):
+        long_answer = "因為1克是0.001公斤，1立方公分是0.000001立方公尺，算出來應該是1000公斤每立方公尺！"
+        shortened, guarded = enforce_response_length(long_answer)
+        self.assertTrue(guarded)
+        self.assertIn("1000公斤每立方公尺", shortened)
+        self.assertLessEqual(len(shortened), 45)
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("如果1克是1000公斤，那2克就是2000公斤每立方公尺吧？", "confused"),
+            ("應該是2000公斤每立方公尺吧？", "confused"),
+        ]):
+            reply = OllamaProvider().reply(
+                PROFILES_BY_ID["typical"], StudentState("typical"),
+                "小明，1克每立方公分等於1000公斤每立方公尺。2克每立方公分是多少？",
+                "密度", "理解密度", interaction="auto",
+            )
+        self.assertIn("invalid_unit_conversion", reply.generation_attempts[0]["validation_failures"])
+        self.assertEqual(reply.response, "應該是2000公斤每立方公尺吧？")
+
+    def test_redirected_student_can_answer_with_a_numeric_expression(self):
+        state = StudentState("distracted", participation_count=3, public_formula="密度是質量除以體積。")
+        answer = "啊？喔……是要用84除以42嗎？"
+        with patch.object(OllamaProvider, "_chat", return_value=(answer, "confused")):
+            reply = OllamaProvider().reply(
+                PROFILES_BY_ID["distracted"], state,
+                "小宇，藍盒84克，體積42立方公分。你會拿哪兩個數字來算密度？",
+                "密度", "理解密度", interaction="auto",
+            )
+        self.assertEqual(reply.response, answer)
+        self.assertEqual(reply.retry_count, 0)
+
+    def test_peer_reply_focuses_on_the_current_cut(self):
+        state = StudentState("reserved", public_formula="密度是質量除以體積。")
+        with patch.object(OllamaProvider, "_chat", side_effect=[
+            ("我不太確定……切成四分之一的話，質量跟體積也都變少了吧？", "confused"),
+            ("我猜切半了還是會沉吧？", "confused"),
+        ]):
+            reply = OllamaProvider().reply(
+                PROFILES_BY_ID["reserved"], state, "小晴，如果橡皮擦切成一半，那它在水裡還會往下沉嗎？",
+                "密度", "理解密度", interaction="peer_reply", partner="小明",
+            )
+        self.assertIn("missed_peer_question", reply.generation_attempts[0]["validation_failures"])
+        self.assertEqual(reply.response, "我猜切半了還是會沉吧？")
+
     def test_short_response_is_not_rewritten(self):
         response, guarded = enforce_response_length("我還不太確定，為什麼還要看體積？")
 

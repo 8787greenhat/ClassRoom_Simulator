@@ -68,8 +68,8 @@ def _knowledge_instruction(state: StudentState, message: str) -> str:
         return f"課堂上曾有人說過「{state.public_formula}」。這是聽到的說法，依你的程度判斷是否相信或追問。"
     return "先備知識有限，尚未學過密度的算法。"
 
-DENSITY_PROMPT_VERSION = "density-v4.16.3"
-INTERACTION_PROMPT_VERSION = "density-interaction-v3.7.3"
+DENSITY_PROMPT_VERSION = "density-v4.17"
+INTERACTION_PROMPT_VERSION = "density-interaction-v3.8"
 
 INVALID_STUDENT_RESPONSES = frozenset(
     {"學生發言", "學生回答", "請填入學生發言", "response", "學生的回答"}
@@ -109,12 +109,24 @@ def normalize_student_response(response: str) -> str:
     return normalized
 
 
+_DENSITY_UNIT = r"(?:公斤|kg|克|g)(?:每|[/／])(?:立方公尺|立方公分|m[³3]|cm[³3])"
+
+
 def enforce_response_length(response: str, max_chars: int = 45) -> tuple[str, bool]:
     """Keep one visible utterance within the classroom limit and mark the rewrite."""
     if max_chars < 2:
         raise ValueError("max_chars must be at least 2")
     if len(response) <= max_chars:
         return response, False
+
+    # Prefer the complete result over a clipped unit or a partial conversion.
+    for result in reversed(list(re.finditer(rf"\d+(?:\.\d+)?\s*{_DENSITY_UNIT}", response))):
+        if result.end() >= max_chars:
+            tail = re.split(r"[，,；;。]", response[:result.start()])[-1] + response[result.start():]
+            if len(tail) <= max_chars:
+                return tail, True
+            if len(result.group()) + 1 <= max_chars:
+                return result.group() + "。", True
 
     sentence_endings = "。！？?"
     usable_endings = [
@@ -328,6 +340,14 @@ class OllamaProvider(LLMProvider):
         )
         if behavior_guarded:
             reasons.append("behavior_consistency")
+        if re.search(_DENSITY_UNIT, teacher_message) and any(
+            abs(float(grams) / 1000 - float(kilograms)) > 1e-9
+            for grams, kilograms in re.findall(
+                r"(\d+(?:\.\d+)?)\s*公?克\s*(?:是|等於|=|＝|換成)\s*(\d+(?:\.\d+)?)\s*公斤", response
+            )
+        ):
+            reasons.append("invalid_unit_conversion")
+            text, guarded_emotion = "我有點搞混了，這個單位要怎麼換？", "confused"
         text, length_guarded = enforce_response_length(text)
         if length_guarded:
             reasons.append("response_length")
@@ -350,6 +370,14 @@ class OllamaProvider(LLMProvider):
                 guarded_emotion = "confused"
             if "unintroduced_material" in reasons:
                 text = "我有點搞混了，這題是要看哪個占的空間比較小嗎？"
+        if (
+            interaction == "peer_reply"
+            and re.search(r"切(?:成)?(?:一半|兩半|半)", teacher_message)
+            and re.search(r"四分之一|1[/／]4", response)
+            and not re.search(r"一半|兩半|切半", response)
+        ):
+            reasons.append("missed_peer_question")
+            text, guarded_emotion = "我還沒想好，切半之後會怎樣啊？", "confused"
         if interaction in ("peer_rebuttal", "rebuttal") and weight_claim(teacher_message) is True:
             assertion = response.rstrip("？?")
             if weight_claim(assertion) is True or re.search(r"比較密.{0,8}因為.{0,6}比較重", assertion):
@@ -460,6 +488,13 @@ class OllamaProvider(LLMProvider):
                 text, guarded_emotion = f"{partner}，你有看清楚哪個比較重嗎？", "curious"
             else:
                 text, guarded_emotion = "我想再看一下哪一個比較重。", "confused"
+        if profile.id == "distracted" and "密度" in teacher_message and re.search(
+            r"怎麼知道|怎麼量|怎麼測", teacher_message
+        ) and re.search(r"聽過|聽到|有印象", response) and not re.search(
+            r"秤|量|測|算|質量|體積|重量|不知道|不會|不懂|沒跟上|沒聽清", response
+        ):
+            reasons.append("missed_measurement_task")
+            text, guarded_emotion = "我還沒想到要怎麼量，老師可以再說一次嗎？", "confused"
         if teacher_move == "familiarity" and interaction in ("standard", "auto", "teacher_followup", "student_followup"):
             if any(mentions_density_formula(item) or re.search(
                 r"就是|密度(?:是|指|代表|等於|=|＝|跟|和|與|有多)|公式|除以|比值|比率|比例|每單位|[=＝÷]", item
@@ -581,6 +616,18 @@ class OllamaProvider(LLMProvider):
             instruction = "只回答有沒有聽過，或在哪裡聽過。說完就停，不要解釋意思、計算方式或反問定義。"
         if plan.teacher_move == "lesson_topic" and interaction in ("auto", "standard"):
             instruction = "只說今天要上的單元名稱。"
+        if re.search(_DENSITY_UNIT, teacher_message) and re.search(r"換算|等於多少|是多少", teacher_message):
+            instruction = "直接說換算結果，保留每立方公分或每立方公尺的完整單位。不要重述題目或列出中間步驟。"
+        if profile.id == "distracted" and "密度" in teacher_message and re.search(r"怎麼知道|怎麼量|怎麼測", teacher_message):
+            instruction = "先說你會量哪個量或用哪個工具。若還沒學過測量方法，就說你卡在哪一步。"
+        if interaction == "peer_reply":
+            instruction += " 先回應同學這次問的物件和操作，前一題只供參考。"
+            if re.search(r"浮|沉", teacher_message):
+                instruction += " 同學在問浮沉，說出你對浮沉的猜測或哪裡不懂。"
+        if behavior_type == "hesitant" and any(
+            item["role"] == "assistant" and item["content"].startswith("我不太確定") for item in memory
+        ):
+            instruction += " 上次已經用過『我不太確定』，這次從猜測或卡住的地方開始。"
         if interaction in ("auto", "standard") and "克" in teacher_message and "發現什麼" in teacher_message:
             instruction = "先指出前後哪個數字變了，或說出一個你看不懂的地方。"
         if interaction in ("auto", "standard") and "硬度" in teacher_message and "密度" not in teacher_message:
@@ -674,7 +721,10 @@ class OllamaProvider(LLMProvider):
             "missed_lesson_topic": "教師在問單元名稱，直接說出課堂主題，不要反問",
             "role_consistency": "回答不符合目前角色、迷思或分心狀態",
             "behavior_consistency": "回答沒有呈現本輪預期行為",
-            "response_length": "回答超過 45 個中文字",
+            "response_length": "超過45字，先省略開頭和中間步驟，保留結果及完整單位",
+            "missed_peer_question": "同學問的是切半，先回應他的問題，別沿用上一題的四分之一",
+            "missed_measurement_task": "老師想知道你會怎麼量，說出一個步驟或你卡住的地方",
+            "invalid_unit_conversion": "克和公斤是質量單位，密度換算要保留每立方公分和每立方公尺",
             "adds_unstated_same_mass_condition": "回答擅自加入教師沒有給的『質量相同』條件",
             "adds_unstated_same_volume_condition": "回答擅自加入教師沒有給的『體積相同』條件",
             "answers_comparison_instead_of_definition": "教師問定義，但回答改成比較物體",
@@ -684,6 +734,7 @@ class OllamaProvider(LLMProvider):
             "premature_formula", "unasked_definition", "unasked_calculation", "unasked_relation",
             "reads_internal_instructions", "copies_public_speech", "speaker_label",
             "borrowed_experience", "empty_invitation", "repeated_answer", "circular_reason", "reversed_mass_readings",
+            "invalid_unit_conversion",
         }
         if raw_response is not None and not omit_retry_context.intersection(first_failures):
             retry_messages.append({

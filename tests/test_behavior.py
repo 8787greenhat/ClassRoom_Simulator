@@ -165,6 +165,17 @@ class BehaviorPlanningTests(unittest.TestCase):
         self.assertEqual(examples[0].teacher_move, "definition")
         self.assertNotIn("質量相同", examples[0].teacher)
 
+    def test_proposed_operation_and_negative_comparison_are_not_given_conditions(self):
+        question = "兩塊大小不同，怎麼公平比較？"
+        for response in ("體積不一樣大，不能只看重量。", "要不要先分成一樣大小再比？"):
+            self.assertEqual(teacher_alignment_failures(question, "comparison", response), [])
+        self.assertIn("adds_unstated_same_volume_condition", teacher_alignment_failures(
+            question, "comparison", "兩個體積一樣大，所以可以直接比。"
+        ))
+        self.assertEqual(teacher_alignment_failures(
+            "兩顆球一樣重，哪個比較密？", "comparison", "因為質量一樣大，較小的比較密。"
+        ), [])
+
     def test_definition_rejects_unstated_comparison_condition(self):
         message = "小宇，你知道密度是什麼嗎？"
 

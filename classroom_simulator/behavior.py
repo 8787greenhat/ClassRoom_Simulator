@@ -45,7 +45,7 @@ BEHAVIOR_INSTRUCTIONS = {
     "imaginative": "提出一個天馬行空但仍能連回密度的生活或科幻想像。",
     "redirected": "被明確點名後回到教師的具體問題，嘗試回答但可以不完整。",
     "silent": "當輪不作口頭回答，只輸出省略號，不可補充解釋。",
-    "hesitant": "簡短說不知道或不確定；可以指出卡住處，但不可假裝理解。",
+    "hesitant": "可以試著答一小句、指出卡住的地方或說出猜測。不要每次都用同一個開場。",
 }
 
 BEHAVIOR_FALLBACKS = {
@@ -328,15 +328,14 @@ def teacher_alignment_failures(
         material in response and material not in teacher_message for material in ("木", "鐵")
     ):
         failures.append("unintroduced_material")
-    same_volume_in_question = any(
-        marker in teacher_message for marker in ("體積相同", "同體積", "一樣大", "大小一樣", "體積一樣")
-    )
-    if not same_mass_in_question and any(
-        marker in response for marker in ("質量相同", "同質量", "一樣重", "質量一樣")
-    ):
+    volume_condition = r"體積相同|同體積|(?<!不)一樣大|大小一樣|體積一樣"
+    # A proposed operation is distinct from asserting that the objects already match.
+    proposed = r"(?:分成|切成|弄成|變成|量出|取|拿|找)(?:兩個|兩塊)?一樣大(?:小)?"
+    conditions = re.sub(proposed, "", response)
+    if not same_mass_in_question and re.search(r"質量相同|同質量|(?<!不)一樣重|質量一樣", conditions):
         failures.append("adds_unstated_same_mass_condition")
-    if not same_volume_in_question and any(
-        marker in response for marker in ("體積相同", "同體積", "一樣大", "體積一樣", "大小一樣")
+    if not re.search(volume_condition, teacher_message) and re.search(
+        volume_condition, re.sub(r"(?:質量|重量)一樣大", "", conditions)
     ):
         failures.append("adds_unstated_same_volume_condition")
     if teacher_move == "weight_comparison" and "密度" in response and not any(
@@ -403,6 +402,10 @@ def enforce_behavior_consistency(
         "hesitant": ("不知道", "不確定", "不太確定", "不敢", "還沒想清楚", "我會選", "我猜", "好像", "可能", "應該", "吧", "我覺得", "我想"),
     }
     expected_markers = markers.get(behavior_type)
+    if behavior_type == "redirected" and re.search(r"算|數字|算式", teacher_message):
+        operands = re.search(r"(\d+(?:\.\d+)?)\s*(?:除以|÷|/)\s*(\d+(?:\.\d+)?)", response)
+        if operands and all(number in re.findall(r"\d+(?:\.\d+)?", teacher_message) for number in operands.groups()):
+            return response, emotion, False
     if behavior_type == "redirected" and classify_teacher_move(teacher_message) == "weight_comparison":
         expected_markers = ("重", "輕", "拿起來", "不知道", "不確定")
     if behavior_type == "redirected" and re.search(r"像|例如|比如|舉例", response) and re.search(r"例子|想一個|舉個", teacher_message):
